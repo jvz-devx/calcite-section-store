@@ -1,0 +1,8 @@
+[package]
+name = "section_store"
+version = "0.1.0"
+description = "Section-delta Zstd/LZ4 chunk storage provider plugin for Calcite"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = "../calcite/plugins/sdk" }

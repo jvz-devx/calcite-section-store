@@ -1,0 +1,330 @@
+/// Multi-region SectionStore with open-handle LRU cache, BaseCache, staged
+/// save buffering, parallel batch flush, and stateless staging helpers for
+/// Calx `--safe-only` `Heap.run` plugin calls. Zero `unsafe`.
+module src.store
+
+import std.bytes.{i32_le, put_i32_le, put_u32_le, u32_le}
+import std.fs.{FsError, Kind, kind, make_dir_all, open, read, remove_file}
+import std.pool.{Pool}
+import src.codec.{Records, load as decode_chunk, pack_pos}
+import src.region.{BaseCache, ChunkWrite, RegionFile, chunk_slot, open_existing, open_or_new, region_coords}
+
+pub const MAX_OPEN_REGIONS: usize = 256
+const STAGE_MAGIC: u32 = 0x47545343
+
+enum Kept {
+    Missing
+    Open(RegionFile)
+}
+
+pub struct StoreConfig {
+    pub use_binary: bool = false
+    pub workers: usize = 4
+    pub sync: bool = true
+    pub base_cache_mb: usize = 64
+}
+
+pub struct SectionStore {
+    pub folder: String
+    pub config: StoreConfig
+    pool: Pool? = none
+    kept: LinkedMap<i64, Kept> = LinkedMap<i64, Kept>()
+    bases: BaseCache = BaseCache {}
+    pending: LinkedMap<i64, ChunkWrite> = LinkedMap<i64, ChunkWrite>()
+    blocked: bool = false
+}
+
+impl SectionStore {
+    pub fn new(folder: String, config: StoreConfig) -> SectionStore {
+        var bases = BaseCache {}
+        bases.max_bytes = config.base_cache_mb * 1024 * 1024
+        return SectionStore { folder: folder.copy(), config: config, bases: bases }
+    }
+
+    /// Stages a chunk NBT write in memory (O(1) deduplication if overwritten
+    /// before `flush`). Subsequent `load` calls observe staged bytes immediately.
+    pub fn stage_save(mut self, x: i32, z: i32, nbt: own List<u8>) {
+        self.pending.insert(pack_pos(x, z), ChunkWrite { x: x, z: z, nbt: some(nbt) })
+    }
+
+    /// Stages a chunk deletion in memory until `flush`.
+    pub fn stage_delete(mut self, x: i32, z: i32) {
+        self.pending.insert(pack_pos(x, z), ChunkWrite { x: x, z: z, nbt: none })
+    }
+
+    pub fn pending_count(self) -> usize {
+        return self.pending.len()
+    }
+
+    /// Loads raw chunk NBT: checks staged writes first, then reads from the
+    /// cached open `.cnr` handle and decodes with zero-copy fused assembly.
+    pub fn load(mut self, x: i32, z: i32) -> List<u8>? ! FsError {
+        if self.blocked { fail FsError.BadPath }
+        let key = pack_pos(x, z)
+        if self.pending.contains(key) {
+            if let staged = self.pending[key].nbt {
+                return some(staged.copy())
+            }
+            return none
+        }
+        let rec = try self.read_records(x, z) else return none
+        let raw = decode_chunk(x, z, rec) else fail FsError.BadPath
+        return some(raw)
+    }
+
+    /// Reads compressed `(base, patch)` records from the open `.cnr` handle
+    /// without decompressing (for parallel multi-threaded read pipelines).
+    pub fn read_records(mut self, x: i32, z: i32) -> Records? ! FsError {
+        if self.blocked { fail FsError.BadPath }
+        let (rx, rz) = region_coords(x, z)
+        let rkey = pack_pos(rx, rz)
+        let rf = try self.find(rx, rz, false) else return none
+        var thrown: FsError? = none
+        let got: Records? = match rf.read_records(chunk_slot(x, z)) {
+            ok(r) => r,
+            err(e) => {
+                thrown = some(e)
+                none
+            },
+        }
+        self.kept.insert_first(rkey, Kept.Open(rf))
+        if let e = thrown {
+            self.blocked = true
+            fail e
+        }
+        return got
+    }
+
+    /// Commits all staged writes/deletes grouped by region (one 2-fsync barrier
+    /// per touched region when `config.sync == true`).
+    pub fn flush(mut self, now: i32) ! FsError {
+        if self.blocked { fail FsError.BadPath }
+        if self.pending.is_empty() { return }
+        var batch = List<ChunkWrite>()
+        batch.reserve(self.pending.len())
+        loop {
+            let entry = self.pending.pop_first() else break
+            batch.push(entry.1)
+        }
+        try self.write_batch(batch, now, false)
+    }
+
+    /// Directly commits a batch of chunks grouped by region.
+    pub fn write_batch(mut self, chunks: List<ChunkWrite>, now: i32, stop_before_publish: bool) ! FsError {
+        if self.blocked { fail FsError.BadPath }
+        if chunks.is_empty() { return }
+        var by_region = LinkedMap<i64, List<usize>>()
+        for i in 0..chunks.len() {
+            let (rx, rz) = region_coords(chunks[i].x, chunks[i].z)
+            let rkey = pack_pos(rx, rz)
+            if by_region.contains(rkey) {
+                by_region[rkey].push(i)
+            } else {
+                by_region.insert(rkey, [i])
+            }
+        }
+        if self.config.workers > 1 and self.pool == none {
+            self.pool = some(Pool.new(self.config.workers))
+        }
+        for (rkey, which) in by_region {
+            let (rx, rz) = region_coords(chunks[which[0]].x, chunks[which[0]].z)
+            let found = match self.find(rx, rz, true) {
+                ok(f) => f,
+                err(e) => {
+                    self.blocked = true
+                    fail e
+                },
+            }
+            var rf = found else continue
+            var failed: FsError? = none
+            match rf.commit_batch(chunks, which, now, self.pool, mut self.bases, self.config.use_binary, self.config.sync, stop_before_publish) {
+                ok => {},
+                err(e) => failed = some(e),
+            }
+            self.kept.insert_first(rkey, Kept.Open(rf))
+            if let e = failed {
+                self.blocked = true
+                fail e
+            }
+        }
+    }
+
+    pub fn close(mut self) ! FsError {
+        if let p = self.pool.take() { p.close() }
+        self.bases = BaseCache {}
+        self.pending.clear()
+        var failed: FsError? = none
+        loop {
+            let entry = self.kept.pop_first() else break
+            let (_, kept) = entry
+            match kept {
+                Kept.Open(rf) => {
+                    match rf.close() {
+                        ok => {},
+                        err(e) => if failed == none { failed = some(e) },
+                    }
+                },
+                Kept.Missing => {},
+            }
+        }
+        if self.blocked { fail FsError.BadPath }
+        if let e = failed { fail e }
+    }
+
+    fn find(mut self, rx: i32, rz: i32, create: bool) -> RegionFile? ! FsError {
+        let rkey = pack_pos(rx, rz)
+        if let kept = self.kept.remove(rkey) {
+            match kept {
+                Kept.Open(rf) => return some(rf),
+                Kept.Missing => {
+                    if not create {
+                        self.kept.insert_first(rkey, Kept.Missing)
+                        return none
+                    }
+                },
+            }
+        }
+        if not create {
+            if let rf = try open_existing(self.folder, rx, rz) {
+                try self.make_room()
+                return some(rf)
+            }
+            self.kept.insert_first(rkey, Kept.Missing)
+            try self.make_room()
+            return none
+        }
+        try make_dir_all(self.folder)
+        let rf = try open_or_new(self.folder, rx, rz)
+        try self.make_room()
+        return some(rf)
+    }
+
+    fn make_room(mut self) ! FsError {
+        while self.kept.len() >= MAX_OPEN_REGIONS {
+            let entry = self.kept.pop_last() else break
+            let (_, kept) = entry
+            match kept {
+                Kept.Open(rf) => try rf.close(),
+                Kept.Missing => {},
+            }
+        }
+    }
+}
+
+// --- Stateless staging helpers for `--safe-only` Heap.run plugin callbacks ---
+// Because Calx resets a plugin's Heap after every `on_call`, `OP_SAVE` appends
+// to `<folder>/.stage.bin` (un-fsynced page-cache append), `OP_LOAD` checks the
+// stage log before `.cnr`, and `OP_FLUSH` commits all staged chunks in one
+// parallel 2-fsync `.cnr` batch per region and removes `.stage.bin`.
+
+fn stage_path(folder: String) -> String {
+    return "{folder}/.stage.bin"
+}
+
+fn has_stage(folder: String) -> bool ! FsError {
+    return (try kind(stage_path(folder))) == some(Kind.File)
+}
+
+fn parse_stage(bytes: List<u8>) -> LinkedMap<i64, ChunkWrite> ! FsError {
+    var map = LinkedMap<i64, ChunkWrite>()
+    var at = 0usize
+    while at < bytes.len() {
+        if bytes.len() - at < 16 or u32_le(bytes, at) != STAGE_MAGIC { fail FsError.BadPath }
+        let x = i32_le(bytes, at + 4)
+        let z = i32_le(bytes, at + 8)
+        let n = usize(u32_le(bytes, at + 12))
+        at += 16
+        if n > bytes.len() - at { fail FsError.BadPath }
+        let payload: List<u8>? = if n == 0 { none } else { some(bytes[at..at + n].copy()) }
+        map.insert(pack_pos(x, z), ChunkWrite { x: x, z: z, nbt: payload })
+        at += n
+    }
+    return map
+}
+
+pub fn staged_save(folder: String, x: i32, z: i32, nbt: List<u8>) ! FsError {
+    try make_dir_all(folder)
+    let path = stage_path(folder)
+    let f = try open(path)
+    var io_err: FsError? = none
+    match f.size() {
+        ok(end) => {
+            var rec = List<u8>()
+            rec.reserve(16 + nbt.len())
+            put_u32_le(mut rec, STAGE_MAGIC)
+            put_i32_le(mut rec, x)
+            put_i32_le(mut rec, z)
+            put_u32_le(mut rec, u32.wrap(nbt.len()))
+            rec.extend(nbt)
+            match f.write_parts([(end, rec)], false) {
+                ok => {},
+                err(e) => io_err = some(e),
+            }
+        },
+        err(e) => io_err = some(e),
+    }
+    match f.close() {
+        ok => {},
+        err(e) => if io_err == none { io_err = some(e) },
+    }
+    if let e = io_err { fail e }
+}
+
+pub fn staged_load(folder: String, x: i32, z: i32) -> List<u8>? ! FsError {
+    if try has_stage(folder) {
+        let bytes = try read(stage_path(folder))
+        let map = try parse_stage(bytes)
+        let key = pack_pos(x, z)
+        if map.contains(key) {
+            if let data = map[key].nbt { return some(data.copy()) }
+            return none
+        }
+    }
+    let (rx, rz) = region_coords(x, z)
+    let rf = try open_existing(folder, rx, rz) else return none
+    var io_err: FsError? = none
+    let rec: Records? = match rf.read_records(chunk_slot(x, z)) {
+        ok(r) => r,
+        err(e) => {
+            io_err = some(e)
+            none
+        },
+    }
+    match rf.close() {
+        ok => {},
+        err(e) => if io_err == none { io_err = some(e) },
+    }
+    if let e = io_err { fail e }
+    let pair = rec else return none
+    let raw = decode_chunk(x, z, pair) else fail FsError.BadPath
+    return some(raw)
+}
+
+pub fn staged_flush(folder: String, now: i32, config: StoreConfig) ! FsError {
+    if not (try has_stage(folder)) { return }
+    let path = stage_path(folder)
+    let bytes = try read(path)
+    var map = try parse_stage(bytes)
+    if map.is_empty() {
+        try remove_file(path)
+        return
+    }
+    var batch = List<ChunkWrite>()
+    batch.reserve(map.len())
+    loop {
+        let entry = map.pop_first() else break
+        batch.push(entry.1)
+    }
+    var store = SectionStore.new(folder, config)
+    var io_err: FsError? = none
+    match store.write_batch(batch, now, false) {
+        ok => {},
+        err(e) => io_err = some(e),
+    }
+    match store.close() {
+        ok => {},
+        err(e) => if io_err == none { io_err = some(e) },
+    }
+    if let e = io_err { fail e }
+    try remove_file(path)
+}

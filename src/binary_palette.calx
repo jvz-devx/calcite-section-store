@@ -1,0 +1,333 @@
+/// Optional binary section stream for CNB3. Deduplicates repeated block-state
+/// and biome palette entries into a chunk-local symbol dictionary while keeping
+/// unknown tags byte-for-byte literal. Zero-allocation SymbolSpan expansion.
+module src.binary_palette
+
+import std.bytes.{put_u16_be, put_u16_le, put_u32_be, put_u32_le, u16_be, u16_le, u32_be, u32_le}
+import std.zlib.{crc32_range}
+import src.delta.{Parts}
+
+pub const BLOCK: u8 = 1
+pub const BIOME: u8 = 2
+pub const NOISE: u8 = 3
+pub const Y: u8 = 4
+pub const SKY: u8 = 5
+pub const LIGHT: u8 = 6
+pub const LIMIT: usize = 16777216
+pub const MAGIC: u32 = 0x32504c43
+
+pub struct Symbol {
+    pub kind: u8
+    pub data: List<u8>
+}
+
+pub struct SymbolSpan {
+    pub kind: u8
+    pub start: usize
+    pub end: usize
+}
+
+pub struct Dictionary {
+    pub symbols: List<Symbol> = []
+    ids: Map<u64, u16> = Map<u64, u16>()
+    pub bytes: usize = 0
+}
+
+fn put_nbt_key(out: mut List<u8>, tag_type: u8, name: str) {
+    out.push(tag_type)
+    put_u16_be(mut out, u16.wrap(name.len()))
+    for i in 0..name.len() { out.push(name.byte_at(i)) }
+}
+
+fn put_nbt_list_head(out: mut List<u8>, elem_type: u8, count: usize) {
+    out.push(elem_type)
+    put_u32_be(mut out, u32.wrap(count))
+}
+
+impl Dictionary {
+    pub fn intern(mut self, kind: u8, b: List<u8>, start: usize, end: usize) -> u16? {
+        let hash = (u64(kind) << 32) | u64(crc32_range(b, start, end))
+        if let id = self.ids.get(hash) {
+            if self.symbols[usize(id)].data == b[start..end] { return some(id) }
+        }
+        if self.symbols.len() >= 65535 or end - start > LIMIT - self.bytes { return none }
+        let id = u16.wrap(self.symbols.len())
+        self.symbols.push(Symbol { kind: kind, data: b[start..end].copy() })
+        self.ids.insert(hash, id)
+        self.bytes += end - start
+        return some(id)
+    }
+
+    pub fn wrap(self, rest: List<u8>) -> List<u8> {
+        var out = List<u8>()
+        out.reserve(self.bytes + self.symbols.len() * 5 + rest.len() + 10)
+        put_u32_le(mut out, MAGIC)
+        put_u32_le(mut out, u32.wrap(self.bytes + self.symbols.len() * 5 + 10))
+        put_u16_le(mut out, u16.wrap(self.symbols.len()))
+        for s in self.symbols {
+            out.push(s.kind)
+            put_u32_le(mut out, u32.wrap(s.data.len()))
+            out.extend(s.data)
+        }
+        out.extend(rest)
+        return out
+    }
+}
+
+pub fn binary(parts: Parts) -> bool {
+    return parts.rest.len() >= 4 and u32_le(parts.rest, 0) == MAGIC
+}
+
+pub fn directory_spans(rest: List<u8>, from: usize, to: usize) -> (List<SymbolSpan>, usize)? {
+    if to < from or to - from < 14 or u32_le(rest, from) != MAGIC { return none }
+    let count = usize(u16_le(rest, from + 8))
+    if count > (to - from - 14) / 6 { return none }
+    var symbols = List<SymbolSpan>()
+    symbols.reserve(count)
+    var at = from + 10
+    for _ in 0..count {
+        if to - at < 5 { return none }
+        let k = rest[at]
+        let n = usize(u32_le(rest, at + 1))
+        at += 5
+        if n == 0 or n > to - at or (k != 8 and k != 10) { return none }
+        if k == 8 and (n < 2 or usize(u16_be(rest, at)) + 2 != n) { return none }
+        if k == 10 and rest[at + n - 1] != 0 { return none }
+        symbols.push(SymbolSpan { kind: k, start: at, end: at + n })
+        at += n
+    }
+    if to - at < 4 or usize(u32_le(rest, from + 4)) != at - from { return none }
+    return some((symbols, at))
+}
+
+pub fn width(op: u8, n: usize) -> usize {
+    if n <= 1 { return 0 }
+    var bits = if op == BLOCK { 4usize } else { 1usize }
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}
+
+fn words(bits: usize, entries: usize) -> usize {
+    if bits == 0 { return 0 }
+    let per = 64usize / bits
+    return (entries + per - 1) / per
+}
+
+fn head(out: mut List<u8>, op: u8, kind: u8, first: bool, ids: List<u16>, n: usize) -> bool {
+    if ids.is_empty() or ids.len() > 4096 { return false }
+    let bits = width(op, ids.len())
+    let expected = words(bits, if op == NOISE { 64 } else { 4096 })
+    if n != expected and (op != BIOME or n != words(bits, 64)) { return false }
+    out.push(op)
+    out.push(u8.wrap(bits) | (if kind == 10 { 16u8 } else { 0u8 }) | (if first { 32u8 } else { 0u8 }))
+    put_u16_le(mut out, u16.wrap(ids.len()))
+    for id in ids { put_u16_le(mut out, id) }
+    put_u16_le(mut out, u16.wrap(n))
+    return true
+}
+
+struct Container {
+    kind: u8
+    first: bool
+    count: usize
+    start: usize
+    data: usize
+    longs: usize
+}
+
+fn container_in(b: List<u8>, at: mut usize, limit: usize, op: u8) -> Container? {
+    if limit - at < 5 { return none }
+    let flags = b[at]
+    let n = usize(u16_le(b, at + 1))
+    let start = at + 3
+    if n == 0 or n > 4096 or limit - at < 5 + n * 2 or flags >= 64 { return none }
+    let bits = width(op, n)
+    if bits != usize(flags & 15) { return none }
+    let longs = usize(u16_le(b, start + n * 2))
+    let data = start + n * 2 + 2
+    if (limit - data) / 8 < longs { return none }
+    if longs != words(bits, if op == NOISE { 64 } else { 4096 }) and (op != BIOME or longs != words(bits, 64)) { return none }
+    at = data + longs * 8
+    return some(Container { kind: if flags & 16 != 0 { 10 } else { 8 }, first: flags & 32 != 0, count: n, start: start, data: data, longs: longs })
+}
+
+fn key(b: List<u8>, at: mut usize, k: u8, s: str) -> bool {
+    if b.len() - at < 3 + s.len() or b[at] != k or usize(u16_be(b, at + 1)) != s.len() { return false }
+    for i in 0..s.len() { if b[at + 3 + i] != s.byte_at(i) { return false } }
+    at += 3 + s.len()
+    return true
+}
+
+fn skip_text(b: List<u8>, at: mut usize) -> bool {
+    if b.len() - at < 2 { return false }
+    let n = 2 + usize(u16_be(b, at))
+    if n > b.len() - at { return false }
+    at += n
+    return true
+}
+
+fn skip_state(b: List<u8>, at: mut usize) -> bool {
+    var depth = 1
+    while at < b.len() {
+        let k = b[at]
+        at += 1
+        if k == 0 {
+            depth -= 1
+            if depth == 0 { return true }
+        } else {
+            if not skip_text(b, mut at) { return false }
+            if k == 8 {
+                if not skip_text(b, mut at) { return false }
+            } else if k == 10 and depth < 8 { depth += 1 }
+            else { return false }
+        }
+    }
+    return false
+}
+
+fn import_container(b: List<u8>, at: mut usize, op: u8, out: mut List<u8>, dict: mut Dictionary) -> bool {
+    var payload = 0usize
+    var longs = 0usize
+    let first = key(b, mut at, 12, "data")
+    if first {
+        if b.len() - at < 4 { return false }
+        longs = usize(u32_be(b, at))
+        at += 4
+        if longs == 0 or longs > (b.len() - at) / 8 { return false }
+        payload = at
+        at += longs * 8
+    }
+    if not key(b, mut at, 9, "palette") or b.len() - at < 5 { return false }
+    let kind = b[at]
+    let n = usize(u32_be(b, at + 1))
+    at += 5
+    if (kind != 8 and kind != 10) or n == 0 or n > 4096 { return false }
+    var ids = List<u16>()
+    ids.reserve(n)
+    for _ in 0..n {
+        let start = at
+        if kind == 8 {
+            if b.len() - at < 2 { return false }
+            let length = usize(u16_be(b, at)) + 2
+            if length > b.len() - at { return false }
+            at += length
+        } else {
+            if not skip_state(b, mut at) { return false }
+        }
+        let id = dict.intern(kind, b, start, at) else return false
+        ids.push(id)
+    }
+    if not first and key(b, mut at, 12, "data") {
+        if b.len() - at < 4 { return false }
+        longs = usize(u32_be(b, at))
+        at += 4
+        if longs == 0 or longs > (b.len() - at) / 8 { return false }
+        payload = at
+        at += longs * 8
+    }
+    if at >= b.len() or b[at] != 0 or not head(mut out, op, kind, first, ids, longs) { return false }
+    at += 1
+    if longs > 0 { out.extend(b[payload..payload + longs * 8]) }
+    return true
+}
+
+pub fn import_section(b: List<u8>, dict: mut Dictionary) -> List<u8>? {
+    var out = List<u8>()
+    out.reserve(b.len())
+    var at = 0usize
+    var seen = 0u32
+    while at < b.len() {
+        if b[at] == 0 {
+            if at + 1 != b.len() or seen == 0 { return none }
+            return some(out)
+        }
+        let op = if key(b, mut at, 10, "block_states") { BLOCK }
+        else if key(b, mut at, 10, "biomes") { BIOME }
+        else if key(b, mut at, 10, "noise_biomes") { NOISE }
+        else if key(b, mut at, 1, "Y") { Y }
+        else if key(b, mut at, 7, "SkyLight") { SKY }
+        else if key(b, mut at, 7, "BlockLight") { LIGHT }
+        else { return none }
+        let bit = 1u32 << u32(op)
+        if seen & bit != 0 { return none }
+        seen |= bit
+        if op <= NOISE {
+            if not import_container(b, mut at, op, mut out, mut dict) { return none }
+        } else if op == Y {
+            if at >= b.len() { return none }
+            out.push(op)
+            out.push(b[at])
+            at += 1
+        } else {
+            if b.len() - at < 2052 or u32_be(b, at) != 2048 { return none }
+            out.push(op)
+            out.extend(b[at + 4..at + 2052])
+            at += 2052
+        }
+    }
+    return none
+}
+
+fn data_entry(out: mut List<u8>, b: List<u8>, c: Container) {
+    if c.longs == 0 { return }
+    put_nbt_key(mut out, 12, "data")
+    put_u32_be(mut out, u32.wrap(c.longs))
+    out.extend(b[c.data..c.data + 8 * c.longs])
+}
+
+pub fn expand_range(b: List<u8>, from: usize, to: usize, dict_buf: List<u8>, symbols: List<SymbolSpan>, out: mut List<u8>) -> bool {
+    if to <= from or to > b.len() or (to - from) > LIMIT - out.len() { return false }
+    if b[from] == 0 {
+        if to - from < 2 or b[to - 1] != 0 { return false }
+        out.extend(b[from + 1..to])
+        return true
+    }
+    var seen = 0u32
+    var at = from
+    while at < to {
+        let op = b[at]
+        at += 1
+        if op < 1 or op > LIGHT or seen & (1u32 << u32(op)) != 0 { return false }
+        seen |= 1u32 << u32(op)
+        if op <= NOISE {
+            let c = container_in(b, mut at, to, op) else return false
+            put_nbt_key(mut out, 10, if op == BLOCK { "block_states" } else if op == BIOME { "biomes" } else { "noise_biomes" })
+            if c.first { data_entry(mut out, b, c) }
+            put_nbt_key(mut out, 9, "palette")
+            put_nbt_list_head(mut out, c.kind, c.count)
+            for i in 0..c.count {
+                let j = usize(u16_le(b, c.start + 2 * i))
+                if j >= symbols.len() { return false }
+                let sym = symbols[j]
+                let slen = sym.end - sym.start
+                if out.len() + slen + 4 > LIMIT { return false }
+                if c.kind == 10 and sym.kind == 8 {
+                    out.push(8)
+                    out.push(0)
+                    out.push(0)
+                    out.extend(dict_buf[sym.start..sym.end])
+                    out.push(0)
+                } else {
+                    if c.kind != sym.kind { return false }
+                    out.extend(dict_buf[sym.start..sym.end])
+                }
+            }
+            if not c.first { data_entry(mut out, b, c) }
+            out.push(0)
+        } else if op == Y {
+            if at >= to { return false }
+            put_nbt_key(mut out, 1, "Y")
+            out.push(b[at])
+            at += 1
+        } else {
+            if to - at < 2048 { return false }
+            put_nbt_key(mut out, 7, if op == SKY { "SkyLight" } else { "BlockLight" })
+            put_u32_be(mut out, 2048)
+            out.extend(b[at..at + 2048])
+            at += 2048
+        }
+        if out.len() >= LIMIT { return false }
+    }
+    out.push(0)
+    return true
+}

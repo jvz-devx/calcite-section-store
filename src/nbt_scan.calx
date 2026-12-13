@@ -1,0 +1,193 @@
+/// Zero-allocation NBT boundary scanner. Walks an uncompressed unnamed-root
+/// Java NBT compound in place and records the byte offsets of each compound
+/// element inside the root `"sections"` list without constructing a Tag tree.
+module src.nbt_scan
+
+import std.bytes.{u16_be, u32_be}
+
+pub const MAX_RAW: usize = 16777216
+const MAX_DEPTH: usize = 512
+
+fn skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: usize) -> bool {
+    if depth > MAX_DEPTH { return false }
+    if kind == 1 {
+        if b.len() - at < 1 { return false }
+        at += 1
+        return true
+    }
+    if kind == 2 {
+        if b.len() - at < 2 { return false }
+        at += 2
+        return true
+    }
+    if kind == 3 or kind == 5 {
+        if b.len() - at < 4 { return false }
+        at += 4
+        return true
+    }
+    if kind == 4 or kind == 6 {
+        if b.len() - at < 8 { return false }
+        at += 8
+        return true
+    }
+    if kind == 7 {
+        if b.len() - at < 4 { return false }
+        let n = usize(u32_be(b, at))
+        at += 4
+        if n > b.len() - at { return false }
+        at += n
+        return true
+    }
+    if kind == 8 {
+        if b.len() - at < 2 { return false }
+        let n = usize(u16_be(b, at))
+        at += 2
+        if n > b.len() - at { return false }
+        at += n
+        return true
+    }
+    if kind == 9 {
+        if b.len() - at < 5 { return false }
+        let elem = b[at]
+        let count = usize(u32_be(b, at + 1))
+        at += 5
+        if count == 0 { return true }
+        if elem == 0 or elem > 12 { return false }
+        // Fast fixed-width skip for primitive lists.
+        if elem == 1 {
+            if count > b.len() - at { return false }
+            at += count
+            return true
+        }
+        if elem == 2 {
+            if count > (b.len() - at) / 2 { return false }
+            at += count * 2
+            return true
+        }
+        if elem == 3 or elem == 5 {
+            if count > (b.len() - at) / 4 { return false }
+            at += count * 4
+            return true
+        }
+        if elem == 4 or elem == 6 {
+            if count > (b.len() - at) / 8 { return false }
+            at += count * 8
+            return true
+        }
+        for _ in 0..count {
+            if not skip_payload(elem, b, mut at, depth + 1) { return false }
+        }
+        return true
+    }
+    if kind == 10 {
+        while at < b.len() {
+            let k = b[at]
+            at += 1
+            if k == 0 { return true }
+            if b.len() - at < 2 { return false }
+            let n = usize(u16_be(b, at))
+            at += 2
+            if n > b.len() - at { return false }
+            at += n
+            if not skip_payload(k, b, mut at, depth + 1) { return false }
+        }
+        return false
+    }
+    if kind == 11 {
+        if b.len() - at < 4 { return false }
+        let n = usize(u32_be(b, at))
+        at += 4
+        if n > (b.len() - at) / 4 { return false }
+        at += n * 4
+        return true
+    }
+    if kind == 12 {
+        if b.len() - at < 4 { return false }
+        let n = usize(u32_be(b, at))
+        at += 4
+        if n > (b.len() - at) / 8 { return false }
+        at += n * 8
+        return true
+    }
+    return false
+}
+
+/// Returns section slice boundaries `[start, end_0, end_1, ...]` inside `raw`
+/// (an uncompressed Java NBT compound with unnamed/named root), or `none` if
+/// `raw` is not valid NBT within `MAX_RAW`.
+pub fn boundaries(raw: List<u8>) -> List<usize>? {
+    if raw.len() < 4 or raw.len() > MAX_RAW or raw[0] != 10 { return none }
+    let root_name = usize(u16_be(raw, 1))
+    if 3 + root_name >= raw.len() { return none }
+    var at = 3usize + root_name
+    var cuts = List<usize>()
+    while at < raw.len() {
+        let k = raw[at]
+        at += 1
+        if k == 0 {
+            if at != raw.len() { return none }
+            if cuts.is_empty() { cuts.push(at) }
+            return some(cuts)
+        }
+        if raw.len() - at < 2 { return none }
+        let n = usize(u16_be(raw, at))
+        at += 2
+        if n > raw.len() - at { return none }
+        let is_sections = k == 9 and n == 8 and
+            raw[at] == 115 and raw[at + 1] == 101 and raw[at + 2] == 99 and raw[at + 3] == 116 and
+            raw[at + 4] == 105 and raw[at + 5] == 111 and raw[at + 6] == 110 and raw[at + 7] == 115
+        at += n
+        if is_sections {
+            if not cuts.is_empty() or raw.len() - at < 5 { return none }
+            let count = usize(u32_be(raw, at + 1))
+            if count > 1024 or (count > 0 and raw[at] != 10) { return none }
+            at += 5
+            cuts.reserve(count + 1)
+            cuts.push(at)
+            for _ in 0..count {
+                if not skip_payload(10, raw, mut at, 1) { return none }
+                cuts.push(at)
+            }
+        } else {
+            if not skip_payload(k, raw, mut at, 1) { return none }
+        }
+    }
+    return none
+}
+
+/// Checks whether a root compound contains `xPos` and `zPos` matching `(x, z)`
+/// (used by the offline checker without building a Tag tree).
+pub fn root_chunk_pos(raw: List<u8>) -> (i32, i32)? {
+    if raw.len() < 4 or raw.len() > MAX_RAW or raw[0] != 10 { return none }
+    let root_name = usize(u16_be(raw, 1))
+    if 3 + root_name >= raw.len() { return none }
+    var at = 3usize + root_name
+    var fx: i32? = none
+    var fz: i32? = none
+    while at < raw.len() {
+        let k = raw[at]
+        at += 1
+        if k == 0 {
+            if at != raw.len() { return none }
+            let x = fx else return none
+            let z = fz else return none
+            return some((x, z))
+        }
+        if raw.len() - at < 2 { return none }
+        let n = usize(u16_be(raw, at))
+        at += 2
+        if n > raw.len() - at { return none }
+        let name_at = at
+        at += n
+        if k == 3 and n == 4 and raw[name_at + 1] == 80 and raw[name_at + 2] == 111 and raw[name_at + 3] == 115 {
+            if raw.len() - at < 4 { return none }
+            let v = i32.wrap(u32_be(raw, at))
+            if raw[name_at] == 120 { fx = some(v) }
+            else if raw[name_at] == 122 { fz = some(v) }
+            at += 4
+        } else {
+            if not skip_payload(k, raw, mut at, 1) { return none }
+        }
+    }
+    return none
+}

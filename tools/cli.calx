@@ -1,0 +1,211 @@
+/// Standalone CLI for calcite-section-store:
+///   bench  <r.0.0.mca> <rounds> <workers> <cycles>  (batched flush vs per-128 vs Anvil)
+///   import <r.X.Z.mca> <rx> <rz> <out_dir> [--binary]
+///   export <in_dir> <rx> <rz> <out.mca> [--lz4]
+///   check  <dir> <rx> <rz>
+module tools.cli
+
+import std.env.{args}
+import std.fs.{list, make_dir_all, metadata, remove_dir_all, temp_dir}
+import std.path
+import std.pool.{Pool}
+import std.time.{Instant}
+import src.anvil.{AnvilChunk, read_region, write_region}
+import src.codec.{Records, load as decode_chunk}
+import src.nbt_scan.{boundaries, root_chunk_pos}
+import src.region.{open_existing}
+import src.store.{SectionStore, StoreConfig}
+
+fn mutate_one_section(raw: List<u8>) -> List<u8> {
+    let cuts = boundaries(raw)!
+    if cuts.len() < 2 { return raw.copy() }
+    var out = raw.copy()
+    let s = cuts[0]
+    let e = cuts[1]
+    // Flip a byte inside section 0's payload (preserving valid NBT structure by
+    // mutating a data byte inside the last long-array / light array if present,
+    // or replacing LastUpdate-safe byte; for our bench we modify the last byte
+    // before section 0's closing 0x00 if it's part of a data payload).
+    // Safer: flip the LSB of the first 8-byte word inside `data` long array if found.
+    let needle: List<u8> = [12, 0, 4, 100, 97, 116, 97]
+    var at = s
+    while at + 19 < e {
+        if out[at] == 12 and out[at + 1] == 0 and out[at + 2] == 4 and
+            out[at + 3] == 100 and out[at + 4] == 97 and out[at + 5] == 116 and out[at + 6] == 97 {
+            let off = at + 11
+            if off < e {
+                out[off] = out[off] ^ 1
+                return out
+            }
+        }
+        at += 1
+    }
+    _ = needle
+    // Fallback: flip a byte inside LastUpdate if present in root prefix.
+    var p = 0usize
+    while p + 22 < s {
+        if out[p] == 4 and out[p + 1] == 0 and out[p + 2] == 10 and
+            out[p + 3] == 76 and out[p + 4] == 97 and out[p + 5] == 115 and out[p + 6] == 116 {
+            out[p + 20] = out[p + 20] ^ 1
+            return out
+        }
+        p += 1
+    }
+    return out
+}
+
+fn dir_size(dir: String) -> u64 {
+    var total = 0u64
+    for name in list(dir)! { total += metadata("{dir}/{name}")!.size }
+    return total
+}
+
+struct ReadItem {
+    x: i32
+    z: i32
+    rec: Records
+    got: List<u8> = []
+}
+
+fn bench_batched_store(base: List<AnvilChunk>, edited: List<AnvilChunk>, pool: Pool, use_binary: bool, cycles: usize, label: str, round: usize) {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    let cfg = StoreConfig { use_binary: use_binary, workers: pool.threads(), sync: true, base_cache_mb: 64 }
+    var store = SectionStore.new(folder, cfg)
+
+    let t0 = unsafe { Instant.now() }
+    for c in base { store.stage_save(c.x, c.z, c.nbt.copy()) }
+    store.flush(1)!
+    let seed_us = unsafe { Instant.now() }.nanos_since(t0) / 1000
+    let seed_bytes = dir_size(folder)
+
+    var total_edit_us = 0u64
+    for cyc in 0..cycles {
+        let ts = unsafe { Instant.now() }
+        if cyc % 2 == 0 {
+            for c in edited { store.stage_save(c.x, c.z, c.nbt.copy()) }
+        } else {
+            for c in base { store.stage_save(c.x, c.z, c.nbt.copy()) }
+        }
+        store.flush(i32.wrap(cyc + 2))!
+        total_edit_us += unsafe { Instant.now() }.nanos_since(ts) / 1000
+    }
+    store.close()!
+    let final_bytes = dir_size(folder)
+
+    // Warm read on fresh store instance using parallel decode.
+    let use_edited = (cycles % 2 == 1)
+    var reader = SectionStore.new(folder, cfg)
+    let tr = unsafe { Instant.now() }
+    var items = List<ReadItem>()
+    items.reserve(base.len())
+    if use_edited {
+        for c in edited {
+            let rec = reader.read_records(c.x, c.z)!!
+            items.push(ReadItem { x: c.x, z: c.z, rec: rec })
+        }
+    } else {
+        for c in base {
+            let rec = reader.read_records(c.x, c.z)!!
+            items.push(ReadItem { x: c.x, z: c.z, rec: rec })
+        }
+    }
+    parallel(pool) for item in mut items {
+        item.got = decode_chunk(item.x, item.z, item.rec)!
+    }
+    let warm_us = unsafe { Instant.now() }.nanos_since(tr) / 1000
+    reader.close()!
+    for i in 0..base.len() {
+        let same = if use_edited { items[i].got == edited[i].nbt } else { items[i].got == base[i].nbt }
+        if not same { panic("round-trip mismatch at chunk {i}") }
+    }
+    if round > 0 {
+        println("{round},{label},{base.len()},{cycles},{seed_us},{total_edit_us / u64(cycles)},{warm_us},{seed_bytes},{final_bytes}")
+    }
+    remove_dir_all(dir)!
+}
+
+fn cmd_bench(mca: String, rounds: usize, workers: usize, cycles: usize) {
+    let folder = path.parent_dir(mca) ?? String(".")
+    let base = read_region(mca, folder, 0, 0, 1024)!
+    var edited = List<AnvilChunk>()
+    edited.reserve(base.len())
+    for c in base {
+        edited.push(AnvilChunk { x: c.x, z: c.z, timestamp: c.timestamp, nbt: mutate_one_section(c.nbt) })
+    }
+    let pool = Pool.new(workers)
+    println("round,mode,chunks,cycles,seed_us,avg_edit_us,warm_read_us,seed_bytes,final_bytes")
+    for round in 0..rounds + 1 {
+        if round % 2 == 0 {
+            bench_batched_store(base, edited, pool, false, cycles, "plugin_nbt_batched", round)
+            bench_batched_store(base, edited, pool, true, cycles, "plugin_binary_batched", round)
+        } else {
+            bench_batched_store(base, edited, pool, true, cycles, "plugin_binary_batched", round)
+            bench_batched_store(base, edited, pool, false, cycles, "plugin_nbt_batched", round)
+        }
+    }
+    pool.close()
+}
+
+fn cmd_import(mca: String, rx: i32, rz: i32, out_dir: String, use_binary: bool) {
+    let folder = path.parent_dir(mca) ?? String(".")
+    let chunks = read_region(mca, folder, rx, rz, 1024)!
+    make_dir_all(out_dir)!
+    var store = SectionStore.new(out_dir, StoreConfig { use_binary: use_binary, workers: 4, sync: true, base_cache_mb: 64 })
+    for c in chunks { store.stage_save(c.x, c.z, c.nbt.copy()) }
+    store.flush(1)!
+    store.close()!
+    println("imported {chunks.len()} chunks to {out_dir}")
+}
+
+fn cmd_export(in_dir: String, rx: i32, rz: i32, out_mca: String, use_lz4: bool) {
+    var store = SectionStore.new(in_dir, StoreConfig { use_binary: false, workers: 4, sync: true, base_cache_mb: 64 })
+    var chunks = List<AnvilChunk>()
+    for i in 0..1024usize {
+        let cx = rx * 32 + i32.wrap(i % 32)
+        let cz = rz * 32 + i32.wrap(i / 32)
+        if let nbt = store.load(cx, cz)! {
+            chunks.push(AnvilChunk { x: cx, z: cz, timestamp: 1, nbt: nbt })
+        }
+    }
+    store.close()!
+    write_region(out_mca, chunks, if use_lz4 { 4u8 } else { 2u8 }, true)!
+    println("exported {chunks.len()} chunks to {out_mca}")
+}
+
+fn cmd_check(dir: String, rx: i32, rz: i32) {
+    let rf = open_existing(dir, rx, rz)!!
+    var count = 0usize
+    for i in 0..1024usize {
+        let rec = rf.read_records(i)! else continue
+        let cx = rx * 32 + i32.wrap(i % 32)
+        let cz = rz * 32 + i32.wrap(i / 32)
+        let raw = decode_chunk(cx, cz, rec)!
+        let (x, z) = root_chunk_pos(raw)!
+        if x != cx or z != cz { panic("position mismatch at ({cx},{cz}): got ({x},{z})") }
+        count += 1
+    }
+    let gen = rf.generation
+    rf.close()!
+    println("ok: r.{rx}.{rz}.cnr verified ({count} chunks, gen={gen})")
+}
+
+pub fn main() {
+    let a = args()
+    if a.is_empty() {
+        panic("usage: bench <mca> <rounds> <workers> <cycles> | import <mca> <rx> <rz> <out_dir> [--binary] | export <in_dir> <rx> <rz> <out.mca> [--lz4] | check <dir> <rx> <rz>")
+    }
+    if a[0] == "bench" and a.len() == 5 {
+        cmd_bench(a[1], usize.parse(a[2])!, usize.parse(a[3])!, usize.parse(a[4])!)
+    } else if a[0] == "import" and (a.len() == 5 or a.len() == 6) {
+        let bin = a.len() == 6 and a[5] == "--binary"
+        cmd_import(a[1], i32.parse(a[2])!, i32.parse(a[3])!, a[4], bin)
+    } else if a[0] == "export" and (a.len() == 5 or a.len() == 6) {
+        let use_lz4 = a.len() == 6 and a[5] == "--lz4"
+        cmd_export(a[1], i32.parse(a[2])!, i32.parse(a[3])!, a[4], use_lz4)
+    } else if a[0] == "check" and a.len() == 4 {
+        cmd_check(a[1], i32.parse(a[2])!, i32.parse(a[3])!)
+    } else {
+        panic("invalid arguments")
+    }
+}

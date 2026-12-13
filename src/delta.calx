@@ -1,0 +1,257 @@
+/// CSDL v2: single-base chunk section delta frames with 64-bit base binding,
+/// O(1) section-hash fallback matching, and zero-copy span scanning.
+module src.delta
+
+import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+import std.zstd.{xxh64}
+
+pub struct Parts {
+    pub rest: List<u8>
+    pub sections: List<List<u8>>
+}
+
+const MAGIC_0: u8 = 0x43
+const MAGIC_1: u8 = 0x53
+const MAGIC_2: u8 = 0x44
+const MAGIC_3: u8 = 0x4C
+const VERSION_V2: u8 = 2
+const HEADER_V2_LEN: usize = 13
+const MIN_FRAME_V2_LEN: usize = 21
+
+pub const OP_SAME: u8 = 0
+pub const OP_BASE: u8 = 1
+pub const OP_LITERAL: u8 = 2
+
+const MAX_SECTIONS: usize = 1024
+const MAX_DECODED: usize = 64 * 1024 * 1024
+
+pub struct FrameView {
+    pub rest_start: usize
+    pub rest_end: usize
+    pub ops_start: usize
+    pub section_count: usize
+    pub section_spans: List<(usize, usize)>
+}
+
+/// Encodes `current` against one immutable `base` (bound by 64-bit `base_hash`).
+/// Unchanged sections at the same index emit 1 byte (`OP_SAME`); moved identical
+/// sections emit 5 bytes (`OP_BASE`); modified sections emit literal bytes.
+pub fn encode_delta(base: Parts, base_hashes: List<u64>, current: Parts, base_hash: u64, rest: List<u8>) -> List<u8> {
+    if current.sections.len() > MAX_SECTIONS or current.rest.len() > MAX_DECODED {
+        panic("section_store.delta: chunk exceeds frame limits")
+    }
+    var remaining = MAX_DECODED - current.rest.len()
+    let base_len = base.sections.len()
+    var out = List<u8>()
+    let est = if base_len == 0 {
+        var s = rest.len() + MIN_FRAME_V2_LEN + current.sections.len() * 5
+        for sec in current.sections { s += sec.len() }
+        s
+    } else {
+        rest.len() + MIN_FRAME_V2_LEN + current.sections.len() + 512
+    }
+    out.reserve(est)
+    out.push(MAGIC_0)
+    out.push(MAGIC_1)
+    out.push(MAGIC_2)
+    out.push(MAGIC_3)
+    out.push(VERSION_V2)
+    put_u64_le(mut out, base_hash)
+    put_u32_le(mut out, u32.wrap(rest.len()))
+    out.extend(rest)
+    put_u32_le(mut out, u32.wrap(current.sections.len()))
+    for i in 0..current.sections.len() {
+        let cur_len = current.sections[i].len()
+        if cur_len > remaining { panic("section_store.delta: chunk exceeds frame limits") }
+        remaining -= cur_len
+        if i < base_len and cur_len == base.sections[i].len() and current.sections[i] == base.sections[i] {
+            out.push(OP_SAME)
+            continue
+        }
+        var matched: usize? = none
+        if base_len > 0 {
+            let h = xxh64(current.sections[i])
+            let use_hash = base_hashes.len() == base_len
+            for j in 0..base_len {
+                if j == i or base.sections[j].len() != cur_len { continue }
+                if use_hash and base_hashes[j] != h { continue }
+                if current.sections[i] == base.sections[j] {
+                    matched = some(j)
+                    break
+                }
+            }
+        }
+        if let idx = matched {
+            out.push(OP_BASE)
+            put_u32_le(mut out, u32.wrap(idx))
+        } else {
+            out.push(OP_LITERAL)
+            put_u32_le(mut out, u32.wrap(cur_len))
+            out.extend(current.sections[i])
+        }
+    }
+    return out
+}
+
+/// Validates a base frame in one zero-copy pass and records `(start, end)` spans.
+pub fn scan_base(frame: List<u8>) -> FrameView? {
+    let body_end = frame.len()
+    if body_end < MIN_FRAME_V2_LEN { return none }
+    if frame[0] != MAGIC_0 or frame[1] != MAGIC_1 or frame[2] != MAGIC_2 or frame[3] != MAGIC_3 { return none }
+    if frame[4] != VERSION_V2 or u64_le(frame, 5) != 0 { return none }
+    var at = HEADER_V2_LEN
+    let rest_len = usize(u32_le(frame, at))
+    at += 4
+    if body_end - at < rest_len { return none }
+    let rest_start = at
+    at += rest_len
+    if body_end - at < 4 { return none }
+    let section_count = usize(u32_le(frame, at))
+    at += 4
+    if section_count > body_end - at or section_count > MAX_SECTIONS or rest_len > MAX_DECODED { return none }
+    var remaining = MAX_DECODED - rest_len
+    let ops_start = at
+    var spans = List<(usize, usize)>()
+    spans.reserve(section_count)
+    for _ in 0..section_count {
+        if body_end - at < 5 or frame[at] != OP_LITERAL { return none }
+        let sec_len = usize(u32_le(frame, at + 1))
+        at += 5
+        if body_end - at < sec_len or sec_len > remaining { return none }
+        spans.push((at, at + sec_len))
+        remaining -= sec_len
+        at += sec_len
+    }
+    if at != body_end { return none }
+    return some(FrameView {
+        rest_start: rest_start,
+        rest_end: rest_start + rest_len,
+        ops_start: ops_start,
+        section_count: section_count,
+        section_spans: spans,
+    })
+}
+
+/// Validates a patch frame against `base_hash` and `base_spans` without copying section data.
+pub fn validate_patch(frame: List<u8>, base_hash: u64, base_spans: List<(usize, usize)>) -> FrameView? {
+    let body_end = frame.len()
+    if body_end < MIN_FRAME_V2_LEN { return none }
+    if frame[0] != MAGIC_0 or frame[1] != MAGIC_1 or frame[2] != MAGIC_2 or frame[3] != MAGIC_3 { return none }
+    if frame[4] != VERSION_V2 or u64_le(frame, 5) != base_hash { return none }
+    var at = HEADER_V2_LEN
+    let rest_len = usize(u32_le(frame, at))
+    at += 4
+    if body_end - at < rest_len { return none }
+    let rest_start = at
+    at += rest_len
+    if body_end - at < 4 { return none }
+    let section_count = usize(u32_le(frame, at))
+    at += 4
+    if section_count > body_end - at or section_count > MAX_SECTIONS or rest_len > MAX_DECODED { return none }
+    var remaining = MAX_DECODED - rest_len
+    let ops_start = at
+    let base_len = base_spans.len()
+    for i in 0..section_count {
+        if body_end - at < 1 { return none }
+        let op = frame[at]
+        at += 1
+        if op == OP_SAME {
+            if i >= base_len { return none }
+            let blen = base_spans[i].1 - base_spans[i].0
+            if blen > remaining { return none }
+            remaining -= blen
+        } else if op == OP_BASE {
+            if body_end - at < 4 { return none }
+            let idx = usize(u32_le(frame, at))
+            at += 4
+            if idx >= base_len { return none }
+            let blen = base_spans[idx].1 - base_spans[idx].0
+            if blen > remaining { return none }
+            remaining -= blen
+        } else if op == OP_LITERAL {
+            if body_end - at < 4 { return none }
+            let sec_len = usize(u32_le(frame, at))
+            at += 4
+            if body_end - at < sec_len or sec_len > remaining { return none }
+            remaining -= sec_len
+            at += sec_len
+        } else {
+            return none
+        }
+    }
+    if at != body_end { return none }
+    return some(FrameView {
+        rest_start: rest_start,
+        rest_end: rest_start + rest_len,
+        ops_start: ops_start,
+        section_count: section_count,
+        section_spans: [],
+    })
+}
+
+/// Validates and materializes a CSDL v2 frame into `Parts` (used on BaseCache miss).
+pub fn restore(base: Parts, frame: List<u8>, base_hash: u64) -> Parts? {
+    let body_end = frame.len()
+    if body_end < MIN_FRAME_V2_LEN { return none }
+    if frame[0] != MAGIC_0 or frame[1] != MAGIC_1 or frame[2] != MAGIC_2 or frame[3] != MAGIC_3 { return none }
+    if frame[4] != VERSION_V2 or u64_le(frame, 5) != base_hash { return none }
+    var at = HEADER_V2_LEN
+    let rest_len = usize(u32_le(frame, at))
+    at += 4
+    if body_end - at < rest_len { return none }
+    let rest_start = at
+    at += rest_len
+    if body_end - at < 4 { return none }
+    let section_count = usize(u32_le(frame, at))
+    at += 4
+    if section_count > body_end - at or section_count > MAX_SECTIONS or rest_len > MAX_DECODED { return none }
+    var remaining = MAX_DECODED - rest_len
+    let ops_start = at
+    let base_len = base.sections.len()
+    for i in 0..section_count {
+        if body_end - at < 1 { return none }
+        let op = frame[at]
+        at += 1
+        if op == OP_SAME {
+            if i >= base_len or base.sections[i].len() > remaining { return none }
+            remaining -= base.sections[i].len()
+        } else if op == OP_BASE {
+            if body_end - at < 4 { return none }
+            let idx = usize(u32_le(frame, at))
+            at += 4
+            if idx >= base_len or base.sections[idx].len() > remaining { return none }
+            remaining -= base.sections[idx].len()
+        } else if op == OP_LITERAL {
+            if body_end - at < 4 { return none }
+            let sec_len = usize(u32_le(frame, at))
+            at += 4
+            if body_end - at < sec_len or sec_len > remaining { return none }
+            remaining -= sec_len
+            at += sec_len
+        } else {
+            return none
+        }
+    }
+    if at != body_end { return none }
+    let rest = frame[rest_start..rest_start + rest_len].copy()
+    var sections = List<List<u8>>()
+    sections.reserve(section_count)
+    var pos = ops_start
+    for i in 0..section_count {
+        let op = frame[pos]
+        pos += 1
+        if op == OP_SAME {
+            sections.push(base.sections[i].copy())
+        } else if op == OP_BASE {
+            let idx = usize(u32_le(frame, pos))
+            pos += 4
+            sections.push(base.sections[idx].copy())
+        } else {
+            let sec_len = usize(u32_le(frame, pos))
+            pos += 4
+            sections.push(frame[pos..pos + sec_len].copy())
+            pos += sec_len
+        }
+    }
+    return some(Parts { rest: rest, sections: sections })
+}

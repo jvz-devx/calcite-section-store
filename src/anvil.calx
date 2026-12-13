@@ -1,0 +1,120 @@
+/// Minimal standalone Anvil `.mca` reader/writer (Deflate, LZ4, Uncompressed,
+/// and external `.mcc` files) for offline import/export and benchmarking.
+module src.anvil
+
+import std.bytes.{put_u32_be, set_u32_be, u32_be}
+import std.fs.{FsError, Kind, kind, open, read}
+import std.lz4
+import std.zlib.{Format, compress, decompress}
+
+const SECTOR: usize = 4096
+const HEADER: usize = 8192
+const MAX_UNCOMPRESSED: usize = 16777216
+
+pub struct AnvilChunk {
+    pub x: i32
+    pub z: i32
+    pub timestamp: i32
+    pub nbt: List<u8>
+}
+
+fn unpack_payload(scheme: u8, payload: List<u8>) -> List<u8>? {
+    if scheme == 1 {
+        return match decompress(payload, Format.Gzip, MAX_UNCOMPRESSED) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+    }
+    if scheme == 2 {
+        return match decompress(payload, Format.Zlib, MAX_UNCOMPRESSED) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+    }
+    if scheme == 3 {
+        if payload.len() > MAX_UNCOMPRESSED { return none }
+        return some(payload.copy())
+    }
+    if scheme == 4 {
+        return match lz4.decompress(payload, MAX_UNCOMPRESSED) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+    }
+    return none
+}
+
+/// Reads all present chunks from an Anvil `r.{rx}.{rz}.mca` file.
+pub fn read_region(mca_path: String, folder: String, rx: i32, rz: i32, limit: usize = 1024) -> List<AnvilChunk> ! FsError {
+    let image = try read(mca_path)
+    var out = List<AnvilChunk>()
+    if image.len() < HEADER { return out }
+    for i in 0..1024usize {
+        if out.len() >= limit { break }
+        let entry = u32_be(image, i * 4)
+        if entry == 0 { continue }
+        let sector = usize((entry >> 8) & 0xFFFFFF)
+        let count = usize(entry & 0xFF)
+        if sector < 2 or count == 0 { fail FsError.BadPath }
+        let off = sector * SECTOR
+        if off + 5 > image.len() { fail FsError.BadPath }
+        let length = usize(u32_be(image, off))
+        if length == 0 or off + 4 + length > image.len() { fail FsError.BadPath }
+        let raw_scheme = image[off + 4]
+        let cx = rx * 32 + i32.wrap(i % 32)
+        let cz = rz * 32 + i32.wrap(i / 32)
+        let ts = i32.wrap(u32_be(image, 4096 + i * 4))
+        let payload = if (raw_scheme & 128) != 0 {
+            let ext = "{folder}/c.{cx}.{cz}.mcc"
+            if (try kind(ext)) != some(Kind.File) { fail FsError.NotFound }
+            try read(ext)
+        } else {
+            image[off + 5..off + 4 + length].copy()
+        }
+        let scheme = raw_scheme & 127
+        let nbt = unpack_payload(scheme, payload) else fail FsError.BadPath
+        out.push(AnvilChunk { x: cx, z: cz, timestamp: ts, nbt: nbt })
+    }
+    return out
+}
+
+/// Writes a full Anvil `.mca` region file using `scheme` (`2 = Deflate`, `4 = LZ4`).
+pub fn write_region(mca_path: String, chunks: List<AnvilChunk>, scheme: u8, sync: bool) ! FsError {
+    var header: List<u8> = [0; HEADER]
+    var body = List<u8>()
+    var next_sector = 2usize
+    for c in chunks {
+        let slot = usize.wrap((c.x & 31) + ((c.z & 31) << 5))
+        let compressed = if scheme == 4 {
+            lz4.compress(c.nbt)
+        } else if scheme == 3 {
+            c.nbt.copy()
+        } else {
+            compress(c.nbt, Format.Zlib, 6)
+        }
+        let rec_len = 1 + compressed.len()
+        let sectors = (4 + rec_len + SECTOR - 1) / SECTOR
+        if sectors == 0 or sectors > 255 { fail FsError.BadPath }
+        set_u32_be(mut header, slot * 4, u32.wrap((next_sector << 8) | sectors))
+        set_u32_be(mut header, 4096 + slot * 4, u32.wrap(c.timestamp))
+        put_u32_be(mut body, u32.wrap(rec_len))
+        body.push(scheme)
+        body.extend(compressed)
+        let rem = (4 + rec_len) % SECTOR
+        if rem != 0 {
+            for _ in 0..(SECTOR - rem) { body.push(0) }
+        }
+        next_sector += sectors
+    }
+    let f = try open(mca_path)
+    var io_err: FsError? = none
+    match f.write_parts([(0, header), (u64(HEADER), body)], sync) {
+        ok => {},
+        err(e) => io_err = some(e),
+    }
+    match f.close() {
+        ok => {},
+        err(e) => if io_err == none { io_err = some(e) },
+    }
+    if let e = io_err { fail e }
+}

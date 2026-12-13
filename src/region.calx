@@ -1,0 +1,491 @@
+/// Single-file `.cnr` region container with two alternating 37,120-byte root
+/// slots, 64-bit XXH64 integrity, copy-on-write 256-byte data extents, and
+/// coalesced contiguous disk writes. Zero `unsafe`.
+module src.region
+
+import std.bytes.{set_u32_le, set_u64_le, u32_le, u64_le}
+import std.fs.{File, FsError, Kind, create_new, kind, open, remove_file, rename_synced}
+import std.pool.{Pool}
+import std.random.{Random}
+import std.zstd.{xxh64}
+import src.codec.{Base, Records, pack_pos, prepare_raw, save_cached}
+
+const MAGIC: u32 = 0x31524e43
+const FORMAT_VERSION: u32 = 1
+const UNIT: usize = 256
+const ENTRY_SIZE: usize = 36
+pub const SLOT_SIZE: usize = 37120
+pub const HEADER_SIZE: usize = 74240
+const MAX_RECORD: usize = 18 * 1024 * 1024
+
+pub fn region_coords(cx: i32, cz: i32) -> (i32, i32) {
+    return (cx >> 5, cz >> 5)
+}
+
+pub fn chunk_slot(cx: i32, cz: i32) -> usize {
+    return usize.wrap((cx & 31) + ((cz & 31) << 5))
+}
+
+pub fn region_file_name(rx: i32, rz: i32) -> String {
+    return "r.{rx}.{rz}.cnr"
+}
+
+fn slot_off(i: usize) -> usize { return 32 + i * ENTRY_SIZE }
+fn units(n: usize) -> usize { return (n + UNIT - 1) / UNIT }
+fn data_offset(start_unit: u32) -> u64 { return u64(HEADER_SIZE) + u64(start_unit - 1) * u64(UNIT) }
+
+fn seal(table: mut List<u8>) {
+    set_u64_le(mut table, 24, 0)
+    let sum = xxh64(table)
+    set_u64_le(mut table, 24, sum)
+}
+
+fn empty_table(rx: i32, rz: i32) -> List<u8> {
+    var empty: List<u8> = [0; SLOT_SIZE]
+    set_u32_le(mut empty, 0, MAGIC)
+    set_u32_le(mut empty, 4, FORMAT_VERSION)
+    set_u64_le(mut empty, 8, u64.wrap(pack_pos(rx, rz)))
+    set_u64_le(mut empty, 16, 0)
+    seal(mut empty)
+    return empty
+}
+
+fn is_regular(file: String) -> bool ! FsError {
+    return match try kind(file) {
+        none => false,
+        some(Kind.File) => true,
+        _ => fail FsError.BadPath,
+    }
+}
+
+fn temp_pending(target: String) -> String {
+    var rng = Random.system()
+    let id = rng.next_u64()
+    return "{target}.pending-{id}.tmp"
+}
+
+fn ranges(table: List<u8>, size: u64) -> List<u64> ! FsError {
+    var used = List<u64>()
+    for i in 0..1024usize {
+        let base_at = slot_off(i)
+        let base_start = u32_le(table, base_at)
+        for j in 0..2usize {
+            let at = base_at + j * 16
+            let start = usize(u32_le(table, at))
+            let n = usize(u32_le(table, at + 4))
+            let h = u64_le(table, at + 8)
+            if start == 0 {
+                if n != 0 or h != 0 { fail FsError.BadPath }
+                continue
+            }
+            if j == 1 and base_start == 0 { fail FsError.BadPath }
+            if n < 13 or n > MAX_RECORD or u64(HEADER_SIZE) + u64(start - 1) * u64(UNIT) + u64(n) > size { fail FsError.BadPath }
+            used.push((u64(start) << 32) | u64(units(n)))
+        }
+    }
+    used.sort()
+    var next = 1u64
+    for extent in used {
+        if (extent >> 32) < next { fail FsError.BadPath }
+        next = (extent >> 32) + (extent & 0xFFFFFFFF)
+    }
+    return used
+}
+
+fn verify_slot(header: List<u8>, off: usize, rx: i32, rz: i32, file_size: u64) -> (List<u8>, u64, List<u64>)? {
+    if header.len() < off + SLOT_SIZE { return none }
+    if u32_le(header, off) != MAGIC or u32_le(header, off + 4) != FORMAT_VERSION { return none }
+    if u64_le(header, off + 8) != u64.wrap(pack_pos(rx, rz)) { return none }
+    let generation = u64_le(header, off + 16)
+    if generation == 0 { return none }
+    let expected = u64_le(header, off + 24)
+    var candidate = header[off..off + SLOT_SIZE].copy()
+    set_u64_le(mut candidate, 24, 0)
+    if xxh64(candidate) != expected { return none }
+    set_u64_le(mut candidate, 24, expected)
+    let used = match ranges(candidate, file_size) {
+        ok(u) => u,
+        err(_) => return none,
+    }
+    return some((candidate, generation, used))
+}
+
+pub struct BaseCache {
+    entries: LinkedMap<i64, Base> = LinkedMap<i64, Base>()
+    bytes: usize = 0
+    pub max_bytes: usize = 64 * 1024 * 1024
+    pub max_entries: usize = 2048
+}
+
+impl BaseCache {
+    pub fn take(mut self, key: i64) -> Base? {
+        let b = self.entries.remove(key) else return none
+        self.bytes -= b.cost
+        return some(b)
+    }
+
+    pub fn put(mut self, key: i64, base: own Base) {
+        self.bytes += base.cost
+        self.entries.insert_first(key, base)
+        while self.bytes > self.max_bytes or self.entries.len() > self.max_entries {
+            let (_, old) = self.entries.pop_last()!
+            self.bytes -= old.cost
+        }
+    }
+}
+
+pub struct ChunkWrite {
+    pub x: i32
+    pub z: i32
+    pub nbt: List<u8>?
+}
+
+struct Pending {
+    x: i32
+    z: i32
+    k: usize
+    prev_len: u32
+    prev_hash: u64
+    cached: Base?
+    previous: List<u8>
+    result: Records? = none
+}
+
+struct Alloc {
+    used: List<u64>
+    cursor: usize = 1
+    next: usize = 0
+    coalesced: List<(u64, List<u8>)> = []
+    run_offset: u64 = 0
+    run_end_unit: usize = 0
+    run_buf: List<u8> = []
+}
+
+impl Alloc {
+    fn flush_run(mut self) {
+        if not self.run_buf.is_empty() {
+            let buf = self.run_buf.copy()
+            self.coalesced.push((self.run_offset, buf))
+            self.run_buf.clear()
+        }
+    }
+
+    fn place(mut self, table: mut List<u8>, at: usize, data: own List<u8>, hash: u64) ! FsError {
+        let n = units(data.len())
+        while self.next < self.used.len() {
+            let span = self.used[self.next]
+            let start = usize.wrap(span >> 32)
+            if self.cursor + n <= start { break }
+            self.cursor = start + usize.wrap(span & 0xFFFFFFFF)
+            self.next += 1
+        }
+        if self.cursor + n > 0xFFFFFFFFusize or data.len() > MAX_RECORD { fail FsError.BadPath }
+        set_u32_le(mut table, at, u32.wrap(self.cursor))
+        set_u32_le(mut table, at + 4, u32.wrap(data.len()))
+        set_u64_le(mut table, at + 8, hash)
+        let off = data_offset(u32.wrap(self.cursor))
+        if not self.run_buf.is_empty() and self.cursor == self.run_end_unit {
+            let pad = (UNIT - (self.run_buf.len() % UNIT)) % UNIT
+            for _ in 0..pad { self.run_buf.push(0) }
+            self.run_buf.extend(data)
+            self.run_end_unit = self.cursor + n
+        } else {
+            self.flush_run()
+            self.run_offset = off
+            self.run_end_unit = self.cursor + n
+            self.run_buf = data
+        }
+        self.cursor += n
+    }
+
+    fn finish(mut self) -> List<(u64, List<u8>)> {
+        self.flush_run()
+        return self.coalesced.copy()
+    }
+}
+
+pub struct RegionFile {
+    pub path: String
+    pub rx: i32
+    pub rz: i32
+    table: List<u8>
+    handle: File? = none
+    active_slot: usize = 0
+    pub generation: u64 = 0
+    file_size: u64 = 0
+    used: List<u64> = []
+}
+
+pub fn open_existing(folder: String, rx: i32, rz: i32) -> RegionFile? ! FsError {
+    let path = "{folder}/{region_file_name(rx, rz)}"
+    if not (try is_regular(path)) { return none }
+    let f = try open(path)
+    let file_size = match f.size() {
+        ok(s) => s,
+        err(e) => {
+            match f.close() { ok => {}, err(_) => {} }
+            fail e
+        },
+    }
+    if file_size < u64(HEADER_SIZE) {
+        match f.close() { ok => {}, err(_) => {} }
+        fail FsError.BadPath
+    }
+    let header = match f.read_part(0, HEADER_SIZE) {
+        ok(b) => b,
+        err(e) => {
+            match f.close() { ok => {}, err(_) => {} }
+            fail e
+        },
+    }
+    if header.len() != HEADER_SIZE {
+        match f.close() { ok => {}, err(_) => {} }
+        fail FsError.BadPath
+    }
+    let s0 = verify_slot(header, 0, rx, rz, file_size)
+    let s1 = verify_slot(header, SLOT_SIZE, rx, rz, file_size)
+    var chosen_slot = 0usize
+    var chosen_table = List<u8>()
+    var chosen_gen = 0u64
+    var chosen_used = List<u64>()
+    if let a = s0 {
+        chosen_slot = 0
+        chosen_table = a.0
+        chosen_gen = a.1
+        chosen_used = a.2
+    }
+    if let b = s1 {
+        if chosen_gen == 0 or b.1 > chosen_gen {
+            chosen_slot = 1
+            chosen_table = b.0
+            chosen_gen = b.1
+            chosen_used = b.2
+        }
+    }
+    if chosen_gen == 0 {
+        match f.close() { ok => {}, err(_) => {} }
+        fail FsError.BadPath
+    }
+    return some(RegionFile {
+        path: path,
+        rx: rx,
+        rz: rz,
+        table: chosen_table,
+        handle: some(f),
+        active_slot: chosen_slot,
+        generation: chosen_gen,
+        file_size: file_size,
+        used: chosen_used,
+    })
+}
+
+pub fn open_or_new(folder: String, rx: i32, rz: i32) -> RegionFile ! FsError {
+    if let existing = try open_existing(folder, rx, rz) {
+        return existing
+    }
+    let path = "{folder}/{region_file_name(rx, rz)}"
+    return RegionFile {
+        path: path,
+        rx: rx,
+        rz: rz,
+        table: empty_table(rx, rz),
+        handle: none,
+        active_slot: 0,
+        generation: 0,
+        file_size: 0,
+        used: [],
+    }
+}
+
+impl RegionFile {
+    pub fn close(own self) ! FsError {
+        var s = self
+        if let f = s.handle.take() {
+            try f.close()
+        }
+    }
+
+    pub fn sync(self) ! FsError {
+        if let f = self.handle {
+            try f.sync()
+        }
+    }
+
+    pub fn has(self, i: usize) -> bool { return u32_le(self.table, slot_off(i)) != 0 }
+    pub fn timestamp(self, i: usize) -> i32 { return i32.wrap(u32_le(self.table, slot_off(i) + 32)) }
+
+    pub fn read_records(self, i: usize) -> Records? ! FsError {
+        let at = slot_off(i)
+        let base_start = u32_le(self.table, at)
+        if base_start == 0 { return none }
+        let base_len = usize(u32_le(self.table, at + 4))
+        let base_hash = u64_le(self.table, at + 8)
+        let patch_start = u32_le(self.table, at + 16)
+        let f = self.handle else fail FsError.BadPath
+        if patch_start == 0 {
+            let base = try f.read_part(data_offset(base_start), base_len)
+            if base.len() != base_len { fail FsError.BadPath }
+            return some(Records { base: base, patch: [], base_hash: base_hash, patch_hash: 0, verify_hashes: true })
+        }
+        let patch_len = usize(u32_le(self.table, at + 20))
+        let patch_hash = u64_le(self.table, at + 24)
+        var parts = try f.read_parts([(data_offset(base_start), base_len), (data_offset(patch_start), patch_len)])
+        let patch = parts.pop()!
+        let base = parts.pop()!
+        if base.len() != base_len or patch.len() != patch_len { fail FsError.BadPath }
+        return some(Records { base: base, patch: patch, base_hash: base_hash, patch_hash: patch_hash, verify_hashes: true })
+    }
+
+    fn read_base_only(self, i: usize) -> List<u8> ! FsError {
+        let at = slot_off(i)
+        let base_start = u32_le(self.table, at)
+        let base_len = usize(u32_le(self.table, at + 4))
+        let base_hash = u64_le(self.table, at + 8)
+        let f = self.handle else fail FsError.BadPath
+        let base = try f.read_part(data_offset(base_start), base_len)
+        if base.len() != base_len or xxh64(base) != base_hash { fail FsError.BadPath }
+        return base
+    }
+
+    fn publish_table(mut self, next_table: own List<u8>, writes: List<(u64, List<u8>)>, sync: bool, stop_before_publish: bool) ! FsError {
+        if self.generation == u64.MAX { fail FsError.BadPath }
+        let next_gen = self.generation + 1
+        var sealed = next_table
+        set_u64_le(mut sealed, 16, next_gen)
+        seal(mut sealed)
+        var max_end = self.file_size
+        if max_end < u64(HEADER_SIZE) { max_end = u64(HEADER_SIZE) }
+        for (off, data) in writes {
+            let end = off + u64(data.len())
+            if end > max_end { max_end = end }
+        }
+        if self.handle == none {
+            let pending = temp_pending(self.path)
+            let h = try create_new(pending, 0o600)
+            var header: List<u8> = [0; HEADER_SIZE]
+            for i in 0..SLOT_SIZE { header[i] = sealed[i] }
+            var all_writes = List<(u64, List<u8>)>()
+            all_writes.reserve(1 + writes.len())
+            all_writes.push((0, header))
+            for (off, data) in writes { all_writes.push((off, data.copy())) }
+            var io_err: FsError? = none
+            match h.write_parts(all_writes, sync) {
+                ok => {},
+                err(e) => io_err = some(e),
+            }
+            match h.close() {
+                ok => {},
+                err(e) => if io_err == none { io_err = some(e) },
+            }
+            if let e = io_err {
+                match remove_file(pending) { ok => {}, err(_) => {} }
+                fail e
+            }
+            if stop_before_publish {
+                match remove_file(pending) { ok => {}, err(_) => {} }
+                fail FsError.Os(5)
+            }
+            match rename_synced(pending, self.path) {
+                ok => {},
+                err(e) => {
+                    match remove_file(pending) { ok => {}, err(_) => {} }
+                    fail e
+                },
+            }
+            let opened = try open(self.path)
+            let new_used = try ranges(sealed, max_end)
+            self.handle = some(opened)
+            self.active_slot = 0
+            self.generation = next_gen
+            self.file_size = max_end
+            self.table = sealed
+            self.used = new_used
+            return
+        }
+        if not writes.is_empty() {
+            try self.handle!.write_parts(writes, sync)
+        }
+        if stop_before_publish { fail FsError.Os(5) }
+        let next_slot = 1usize - self.active_slot
+        try self.handle!.write_parts([(u64(next_slot * SLOT_SIZE), sealed.copy())], sync)
+        let new_used = try ranges(sealed, max_end)
+        self.active_slot = next_slot
+        self.generation = next_gen
+        self.file_size = max_end
+        self.table = sealed
+        self.used = new_used
+    }
+
+    pub fn commit_batch(
+        mut self,
+        chunks: List<ChunkWrite>,
+        which: List<usize>,
+        now: i32,
+        pool: Pool?,
+        cache: mut BaseCache,
+        use_binary: bool,
+        sync: bool,
+        stop_before_publish: bool
+    ) ! FsError {
+        if which.is_empty() { return }
+        var table = self.table.copy()
+        var alloc = Alloc { used: self.used.copy() }
+        var latest = LinkedMap<usize, usize>()
+        for k in which { latest.insert(chunk_slot(chunks[k].x, chunks[k].z), k) }
+        var jobs = List<Pending>()
+        jobs.reserve(latest.len())
+        for (i, k) in latest {
+            let cx = chunks[k].x
+            let cz = chunks[k].z
+            let key = pack_pos(cx, cz)
+            let cached = cache.take(key)
+            if chunks[k].nbt != none {
+                let at = slot_off(i)
+                let base_start = u32_le(self.table, at)
+                if base_start == 0 {
+                    jobs.push(Pending { x: cx, z: cz, k: k, prev_len: 0, prev_hash: 0, cached: none, previous: [] })
+                } else {
+                    let base_len = u32_le(self.table, at + 4)
+                    let base_hash = u64_le(self.table, at + 8)
+                    if cached != none and cached!.base_len == base_len and cached!.base_hash == base_hash {
+                        jobs.push(Pending { x: cx, z: cz, k: k, prev_len: base_len, prev_hash: base_hash, cached: cached, previous: [] })
+                    } else {
+                        let prev_bytes = try self.read_base_only(i)
+                        jobs.push(Pending { x: cx, z: cz, k: k, prev_len: base_len, prev_hash: base_hash, cached: none, previous: prev_bytes })
+                    }
+                }
+            } else {
+                for j in 0..ENTRY_SIZE { table[slot_off(i) + j] = 0 }
+            }
+        }
+        if let p = pool {
+            parallel(p) for job in mut jobs {
+                if let parts = prepare_raw(chunks[job.k].nbt!, use_binary) {
+                    job.result = save_cached(job.x, job.z, parts, job.previous, job.prev_len, job.prev_hash, mut job.cached)
+                }
+            }
+        } else {
+            for job in mut jobs {
+                if let parts = prepare_raw(chunks[job.k].nbt!, use_binary) {
+                    job.result = save_cached(job.x, job.z, parts, job.previous, job.prev_len, job.prev_hash, mut job.cached)
+                }
+            }
+        }
+        for job in mut jobs {
+            let record = job.result.take() else fail FsError.BadPath
+            let at = slot_off(chunk_slot(job.x, job.z))
+            if not record.base.is_empty() {
+                let bh = record.base_hash
+                try alloc.place(mut table, at, record.base, bh)
+                for j in 16usize..32 { table[at + j] = 0 }
+            } else {
+                let ph = record.patch_hash
+                try alloc.place(mut table, at + 16, record.patch, ph)
+            }
+            set_u32_le(mut table, at + 32, u32.wrap(now))
+            if let base = job.cached.take() { cache.put(pack_pos(job.x, job.z), base) }
+        }
+        let coalesced = alloc.finish()
+        try self.publish_table(table, coalesced, sync, stop_before_publish)
+    }
+}

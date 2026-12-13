@@ -1,0 +1,164 @@
+/// Comprehensive test suite for calcite-section-store:
+/// - NBT boundary scanner + binary palette + CSDL v2 deltas
+/// - Sector reuse across repeated edits
+/// - Single-slot corruption fallback + dual-slot corruption rejection
+/// - Stop-before-publish crash durability
+/// - Staged save / read-your-own-writes / batched flush (both stateful and stateless)
+module tests.store_test
+
+import std.bytes.{put_i64_be, put_u16_be, put_u32_be}
+import std.fs.{metadata, read, remove_dir_all, temp_dir, write_parts}
+import src.nbt_scan.{boundaries, root_chunk_pos}
+import src.region.{ChunkWrite, SLOT_SIZE, open_existing}
+import src.store.{SectionStore, StoreConfig, staged_flush, staged_load, staged_save}
+
+fn put_key(out: mut List<u8>, k: u8, name: str) {
+    out.push(k)
+    put_u16_be(mut out, u16.wrap(name.len()))
+    for i in 0..name.len() { out.push(name.byte_at(i)) }
+}
+
+fn put_str(out: mut List<u8>, s: str) {
+    put_u16_be(mut out, u16.wrap(s.len()))
+    for i in 0..s.len() { out.push(s.byte_at(i)) }
+}
+
+fn make_chunk_nbt(x: i32, z: i32, tick: i64) -> List<u8> {
+    var out = List<u8>()
+    out.push(10)
+    put_u16_be(mut out, 0)
+    put_key(mut out, 3, "xPos")
+    put_u32_be(mut out, u32.wrap(x))
+    put_key(mut out, 3, "zPos")
+    put_u32_be(mut out, u32.wrap(z))
+    put_key(mut out, 4, "LastUpdate")
+    put_i64_be(mut out, tick)
+    put_key(mut out, 9, "sections")
+    out.push(10)
+    put_u32_be(mut out, 12)
+    for y in 0..12 {
+        put_key(mut out, 1, "Y")
+        out.push(u8.wrap(y))
+        put_key(mut out, 10, "biomes")
+        put_key(mut out, 9, "palette")
+        out.push(8)
+        put_u32_be(mut out, 1)
+        put_str(mut out, "minecraft:plains")
+        out.push(0)
+        put_key(mut out, 10, "block_states")
+        put_key(mut out, 9, "palette")
+        out.push(8)
+        put_u32_be(mut out, 2)
+        put_str(mut out, "minecraft:air")
+        put_str(mut out, "minecraft:stone")
+        put_key(mut out, 12, "data")
+        put_u32_be(mut out, 256)
+        for i in 0..256 {
+            let v = if y == 3 and i == 0 { tick } else { i64(i * 193 + y) }
+            put_i64_be(mut out, v)
+        }
+        out.push(0)
+        out.push(0)
+    }
+    out.push(0)
+    return out
+}
+
+fn test_mode(use_binary: bool) {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    let cfg = StoreConfig { use_binary: use_binary, workers: 2, sync: true, base_cache_mb: 16 }
+    var store = SectionStore.new(folder, cfg)
+
+    let a1 = make_chunk_nbt(-32, -32, 1)
+    let b1 = make_chunk_nbt(-1, -1, 1)
+    if boundaries(a1) == none { panic("boundaries failed") }
+    let (rx, rz) = root_chunk_pos(a1)!
+    if rx != -32 or rz != -32 { panic("root_chunk_pos mismatch") }
+
+    // Staged save + read-your-own-writes before flush.
+    store.stage_save(-32, -32, a1.copy())
+    store.stage_save(-1, -1, b1.copy())
+    if store.load(-32, -32)!! != a1 { panic("pre-flush read mismatch") }
+    store.flush(1)!
+    if store.pending_count() != 0 { panic("pending not cleared") }
+    if store.load(-32, -32)!! != a1 { panic("post-flush read mismatch a") }
+    if store.load(-1, -1)!! != b1 { panic("post-flush read mismatch b") }
+
+    // Repeated edits must emit delta patches and reuse freed sectors.
+    var steady_size = 0u64
+    for tick in 2..32 {
+        let edited = make_chunk_nbt(-32, -32, i64(tick))
+        store.stage_save(-32, -32, edited.copy())
+        store.flush(tick)!
+        if store.load(-32, -32)!! != edited { panic("edit mismatch at tick {tick}") }
+        let len = metadata("{folder}/r.-1.-1.cnr")!.size
+        if tick == 6 { steady_size = len }
+        if tick > 6 and len > steady_size + 1024 { panic("failed to reuse sectors: mode={use_binary} tick={tick} len={len} steady={steady_size}") }
+    }
+
+    // Confirm a delta patch was actually written.
+    let rf = open_existing(folder, -1, -1)!!
+    let rec = rf.read_records(0)!!
+    rf.close()!
+    if rec.patch.is_empty() { panic("expected delta patch") }
+
+    // Injected crash before root-slot publish must preserve tick 31.
+    let a32 = make_chunk_nbt(-32, -32, 32)
+    match store.write_batch([ChunkWrite { x: -32, z: -32, nbt: some(a32) }], 32, true) {
+        ok => panic("acknowledged stopped commit"),
+        err(_) => {},
+    }
+    match store.close() { ok => panic("blocked store closed cleanly"), err(_) => {} }
+
+    var reopened = SectionStore.new(folder, cfg)
+    if reopened.load(-32, -32)!! != make_chunk_nbt(-32, -32, 31) { panic("crash rolled back wrong gen") }
+    if reopened.load(-1, -1)!! != b1 { panic("neighbor chunk lost") }
+
+    // Delete + update in one batch.
+    reopened.stage_delete(-32, -32)
+    let b21 = make_chunk_nbt(-1, -1, 21)
+    reopened.stage_save(-1, -1, b21.copy())
+    reopened.flush(21)!
+    if reopened.load(-32, -32)! != none { panic("delete did not stick") }
+    if reopened.load(-1, -1)!! != b21 { panic("b21 mismatch") }
+    reopened.close()!
+
+    // Single-slot corruption falls back to previous valid root slot; dual-slot fails closed.
+    let path = "{folder}/r.-1.-1.cnr"
+    let bytes = read(path)!
+    write_parts(path, [(32, [bytes[32] ^ 1])], true)!
+    var fallback = SectionStore.new(folder, cfg)
+    _ = fallback.load(-1, -1)!
+    fallback.close()!
+
+    write_parts(path, [(32, [bytes[32] ^ 1]), (u64(SLOT_SIZE + 32), [bytes[SLOT_SIZE + 32] ^ 1])], true)!
+    var broken = SectionStore.new(folder, cfg)
+    match broken.load(-1, -1) { ok(_) => panic("accepted dual-corrupt region"), err(_) => {} }
+    match broken.close() { ok => {}, err(_) => {} }
+
+    write_parts(path, [(0, bytes)], true)!
+    var restored = SectionStore.new(folder, cfg)
+    if restored.load(-1, -1)!! != b21 { panic("restored mismatch") }
+    restored.close()!
+
+    // Test stateless staging helpers (used by --safe-only plugin callbacks).
+    let sdir = "{dir}/staged"
+    let c0 = make_chunk_nbt(0, 0, 100)
+    let c1 = make_chunk_nbt(0, 0, 101)
+    staged_save(sdir, 0, 0, c0.copy())!
+    if staged_load(sdir, 0, 0)!! != c0 { panic("staged pre-flush mismatch") }
+    staged_flush(sdir, 100, cfg)!
+    if staged_load(sdir, 0, 0)!! != c0 { panic("staged post-flush mismatch") }
+    staged_save(sdir, 0, 0, c1.copy())!
+    staged_flush(sdir, 101, cfg)!
+    if staged_load(sdir, 0, 0)!! != c1 { panic("staged delta flush mismatch") }
+
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    test_mode(false)
+    test_mode(true)
+    println("ok (nbt + binary modes passed)")
+}

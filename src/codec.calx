@@ -1,0 +1,335 @@
+/// CNB3: section-delta chunk codec with Zstd bases, Zstd(-1)/Raw patches,
+/// 64-bit XXH64 base binding, and zero-copy fused NBT assembly.
+module src.codec
+
+import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+import std.lz4
+import std.zstd
+import src.binary_palette.{Dictionary, MAGIC as TABLE, binary, directory_spans, expand_range, import_section}
+import src.delta.{OP_BASE, OP_SAME, Parts, encode_delta, restore, scan_base, validate_patch}
+import src.nbt_scan.{MAX_RAW, boundaries}
+
+const V3: u32 = 0x33424e43
+const CODEC_RAW: u8 = 0
+const CODEC_ZSTD: u8 = 4
+const CODEC_LZ4: u8 = 8
+const CODEC_MASK: u8 = 12
+// 13-byte record header + 243 payload bytes = 1 single 256-byte sector.
+const RAW_SECTOR_PAYLOAD: usize = 243
+
+pub fn pack_pos(x: i32, z: i32) -> i64 {
+    return (i64(z) << 32) | (i64(x) & 0xFFFFFFFFi64)
+}
+
+pub struct Records {
+    pub base: List<u8>
+    pub patch: List<u8>
+    pub base_hash: u64 = 0
+    pub patch_hash: u64 = 0
+    pub verify_hashes: bool = false
+}
+
+pub struct Base {
+    pub base_len: u32
+    pub base_hash: u64
+    pub parts: Parts
+    pub sec_hashes: List<u64>
+    pub cost: usize
+}
+
+fn fits(parts: Parts) -> bool {
+    var total = parts.rest.len()
+    for section in parts.sections { total += section.len() }
+    return total <= MAX_RAW
+}
+
+pub fn split_nbt(raw: List<u8>, cuts: List<usize>) -> Parts? {
+    if raw.len() > MAX_RAW or cuts.is_empty() or cuts.len() > 1025 or cuts[0] > raw.len() { return none }
+    let last_cut = cuts[cuts.len() - 1]
+    if last_cut > raw.len() { return none }
+    var rest = List<u8>()
+    rest.reserve(4 + cuts[0] + (raw.len() - last_cut))
+    put_u32_le(mut rest, u32.wrap(cuts[0]))
+    rest.extend(raw[..cuts[0]])
+    var sections = List<List<u8>>()
+    sections.reserve(cuts.len() - 1)
+    var start = cuts[0]
+    for i in 1usize..cuts.len() {
+        let end = cuts[i]
+        if end <= start or end > raw.len() { return none }
+        sections.push(raw[start..end].copy())
+        start = end
+    }
+    rest.extend(raw[start..])
+    return some(Parts { rest: rest, sections: sections })
+}
+
+pub fn split_binary(raw: List<u8>, cuts: List<usize>) -> Parts? {
+    let plain = split_nbt(raw, cuts) else return none
+    var dictionary = Dictionary {}
+    var sections = List<List<u8>>()
+    sections.reserve(plain.sections.len())
+    for s in plain.sections {
+        if let encoded = import_section(s, mut dictionary) {
+            sections.push(encoded)
+        } else {
+            var literal = List<u8>()
+            literal.reserve(1 + s.len())
+            literal.push(0)
+            literal.extend(s)
+            sections.push(literal)
+        }
+    }
+    let result = Parts { rest: dictionary.wrap(plain.rest), sections: sections }
+    if not fits(result) { return some(plain) }
+    return some(result)
+}
+
+pub fn prepare_raw(raw: List<u8>, use_binary: bool) -> Parts? {
+    let cuts = boundaries(raw) else return none
+    if use_binary { return split_binary(raw, cuts) }
+    return split_nbt(raw, cuts)
+}
+
+fn pack_v3(pos_key: u64, patch: bool, is_binary: bool, bytes: List<u8>, fast_patch: bool) -> List<u8> {
+    let base_flags: u8 = (if patch { 1u8 } else { 0u8 }) | (if is_binary { 2u8 } else { 0u8 })
+    if bytes.len() <= RAW_SECTOR_PAYLOAD {
+        var out = List<u8>()
+        out.reserve(13 + bytes.len())
+        put_u32_le(mut out, V3)
+        put_u64_le(mut out, pos_key)
+        out.push(base_flags | CODEC_RAW)
+        out.extend(bytes)
+        return out
+    }
+    var out = List<u8>()
+    put_u32_le(mut out, V3)
+    put_u64_le(mut out, pos_key)
+    out.push(base_flags | CODEC_ZSTD)
+    let level = if fast_patch { -1 } else { 1 }
+    zstd.compress_into(bytes, 0, bytes.len(), level, false, mut out)
+    if out.len() >= 13 + bytes.len() {
+        out.clear()
+        out.reserve(13 + bytes.len())
+        put_u32_le(mut out, V3)
+        put_u64_le(mut out, pos_key)
+        out.push(base_flags | CODEC_RAW)
+        out.extend(bytes)
+    }
+    return out
+}
+
+fn decompress_v3(pos_key: u64, bytes: List<u8>, expect_patch: bool, out: mut List<u8>) -> bool? {
+    if bytes.len() < 13 or u32_le(bytes, 0) != V3 or u64_le(bytes, 4) != pos_key { return none }
+    let flags = bytes[12]
+    if flags >= 16 { return none }
+    let is_patch = (flags & 1) != 0
+    if is_patch != expect_patch { return none }
+    let is_binary = (flags & 2) != 0
+    let codec = flags & CODEC_MASK
+    if codec == CODEC_RAW {
+        if bytes.len() - 13 > MAX_RAW + 8192 { return none }
+        out.reserve(bytes.len() - 13)
+        out.extend(bytes[13..])
+    } else if codec == CODEC_ZSTD {
+        match zstd.decompress_into(bytes, 13, bytes.len(), u64(MAX_RAW) + 8192, mut out) {
+            ok => {},
+            err(_) => return none,
+        }
+    } else if codec == CODEC_LZ4 {
+        match lz4.decompress_into(bytes, 13, bytes.len(), MAX_RAW + 8192, mut out) {
+            ok(true) => {},
+            _ => return none,
+        }
+    } else {
+        return none
+    }
+    return some(is_binary)
+}
+
+fn decode_base_parts(pos_key: u64, bytes: List<u8>) -> Parts? {
+    var frame = List<u8>()
+    let is_binary = decompress_v3(pos_key, bytes, false, mut frame) else return none
+    let parts = restore(Parts { rest: [], sections: [] }, frame, 0) else return none
+    if not fits(parts) or binary(parts) != is_binary { return none }
+    return some(parts)
+}
+
+fn remember(base_len: u32, base_hash: u64, parts: own Parts) -> Base {
+    var sec_hashes = List<u64>()
+    sec_hashes.reserve(parts.sections.len())
+    var cost = parts.rest.len() + parts.sections.len() * 72
+    for section in parts.sections {
+        sec_hashes.push(zstd.xxh64(section))
+        cost += section.len()
+    }
+    return Base { base_len: base_len, base_hash: base_hash, parts: parts, sec_hashes: sec_hashes, cost: cost }
+}
+
+pub fn save_cached(x: i32, z: i32, current: own Parts, previous: List<u8>, prev_len: u32, prev_hash: u64, cached: mut Base?) -> Records? {
+    if not fits(current) { return none }
+    let pos_key = u64.wrap(pack_pos(x, z))
+    let is_binary = binary(current)
+    if prev_len > 0 {
+        if cached == none or cached!.base_len != prev_len or cached!.base_hash != prev_hash {
+            if previous.is_empty() { return none }
+            let base = decode_base_parts(pos_key, previous) else return none
+            cached = some(remember(prev_len, prev_hash, base))
+        }
+        if binary(cached!.parts) == is_binary {
+            var start = 0usize
+            if is_binary and current.rest.len() >= 14 {
+                let n = usize(u32_le(current.rest, 4))
+                if n >= 10 and n <= current.rest.len() - 4 and n <= cached!.parts.rest.len() and current.rest[..n] == cached!.parts.rest[..n] { start = n }
+            }
+            let frame = encode_delta(cached!.parts, cached!.sec_hashes, current, prev_hash, current.rest[start..])
+            let patch = pack_v3(pos_key, true, is_binary, frame, true)
+            if patch.len() * 4 < usize(prev_len) * 3 {
+                let ph = zstd.xxh64(patch)
+                return some(Records { base: [], patch: patch, base_hash: prev_hash, patch_hash: ph })
+            }
+        }
+    }
+    let full = encode_delta(Parts { rest: [], sections: [] }, [], current, 0, current.rest)
+    let result = pack_v3(pos_key, false, is_binary, full, false)
+    let bh = zstd.xxh64(result)
+    cached = some(remember(u32.wrap(result.len()), bh, current))
+    return some(Records { base: result, patch: [], base_hash: bh, patch_hash: 0 })
+}
+
+/// Zero-copy fused decoder: verifies record XXH64 hashes, decompresses base
+/// (and optional patch), and streams sections directly into one pre-reserved
+/// output NBT buffer without intermediate section copies.
+pub fn load(x: i32, z: i32, records: Records) -> List<u8>? {
+    if records.verify_hashes {
+        if zstd.xxh64(records.base) != records.base_hash { return none }
+        if not records.patch.is_empty() and zstd.xxh64(records.patch) != records.patch_hash { return none }
+    }
+    let pos_key = u64.wrap(pack_pos(x, z))
+    var base_frame = List<u8>()
+    let base_binary = decompress_v3(pos_key, records.base, false, mut base_frame) else return none
+    let base_view = scan_base(base_frame) else return none
+    let base_rest_len = base_view.rest_end - base_view.rest_start
+    let base_has_dict = base_rest_len >= 4 and u32_le(base_frame, base_view.rest_start) == TABLE
+    if base_has_dict != base_binary { return none }
+    if records.patch.is_empty() {
+        var total = base_rest_len
+        for sp in base_view.section_spans { total += sp.1 - sp.0 }
+        if total > MAX_RAW { return none }
+        if not base_binary {
+            if base_rest_len < 4 { return none }
+            let cut = base_view.rest_start + 4 + usize(u32_le(base_frame, base_view.rest_start))
+            if cut > base_view.rest_end { return none }
+            var raw = List<u8>()
+            raw.reserve(total - 4)
+            raw.extend(base_frame[base_view.rest_start + 4..cut])
+            for sp in base_view.section_spans { raw.extend(base_frame[sp.0..sp.1]) }
+            raw.extend(base_frame[cut..base_view.rest_end])
+            return some(raw)
+        }
+        let (symbols, after_dict) = directory_spans(base_frame, base_view.rest_start, base_view.rest_end) else return none
+        let cut = after_dict + 4 + usize(u32_le(base_frame, after_dict))
+        if cut > base_view.rest_end { return none }
+        var result = List<u8>()
+        result.reserve((total + base_view.section_count * 128).min(MAX_RAW))
+        result.extend(base_frame[after_dict + 4..cut])
+        for sp in base_view.section_spans {
+            if not expand_range(base_frame, sp.0, sp.1, base_frame, symbols, mut result) { return none }
+        }
+        if base_view.rest_end - cut > MAX_RAW - result.len() { return none }
+        result.extend(base_frame[cut..base_view.rest_end])
+        return some(result)
+    }
+
+    let bh = if records.base_hash != 0 { records.base_hash } else { zstd.xxh64(records.base) }
+    var patch_frame = List<u8>()
+    let patch_binary = decompress_v3(pos_key, records.patch, true, mut patch_frame) else return none
+    if patch_binary != base_binary { return none }
+    let patch_view = validate_patch(patch_frame, bh, base_view.section_spans) else return none
+    let patch_rest_len = patch_view.rest_end - patch_view.rest_start
+    if not base_binary {
+        if patch_rest_len < 4 { return none }
+        let cut = patch_view.rest_start + 4 + usize(u32_le(patch_frame, patch_view.rest_start))
+        if cut > patch_view.rest_end { return none }
+        var raw = List<u8>()
+        raw.reserve((base_frame.len() + patch_frame.len()).min(MAX_RAW))
+        raw.extend(patch_frame[patch_view.rest_start + 4..cut])
+        var at = patch_view.ops_start
+        for i in 0..patch_view.section_count {
+            let op = patch_frame[at]
+            at += 1
+            if op == OP_SAME {
+                let sp = base_view.section_spans[i]
+                if sp.1 - sp.0 > MAX_RAW - raw.len() { return none }
+                raw.extend(base_frame[sp.0..sp.1])
+            } else if op == OP_BASE {
+                let idx = usize(u32_le(patch_frame, at))
+                at += 4
+                let sp = base_view.section_spans[idx]
+                if sp.1 - sp.0 > MAX_RAW - raw.len() { return none }
+                raw.extend(base_frame[sp.0..sp.1])
+            } else {
+                let sec_len = usize(u32_le(patch_frame, at))
+                at += 4
+                if sec_len > MAX_RAW - raw.len() { return none }
+                raw.extend(patch_frame[at..at + sec_len])
+                at += sec_len
+            }
+        }
+        if patch_view.rest_end - cut > MAX_RAW - raw.len() { return none }
+        raw.extend(patch_frame[cut..patch_view.rest_end])
+        return some(raw)
+    }
+
+    let patch_has_dict = patch_rest_len >= 4 and u32_le(patch_frame, patch_view.rest_start) == TABLE
+    let (symbols, cut_off, borrow_base) = if patch_has_dict {
+        let (syms, after_dict) = directory_spans(patch_frame, patch_view.rest_start, patch_view.rest_end) else return none
+        (syms, after_dict, false)
+    } else {
+        if patch_rest_len < 4 { return none }
+        let (syms, _) = directory_spans(base_frame, base_view.rest_start, base_view.rest_end) else return none
+        (syms, patch_view.rest_start, true)
+    }
+    let cut = cut_off + 4 + usize(u32_le(patch_frame, cut_off))
+    if cut > patch_view.rest_end { return none }
+    var result = List<u8>()
+    result.reserve((base_frame.len() + patch_view.section_count * 128).min(MAX_RAW))
+    result.extend(patch_frame[cut_off + 4..cut])
+    var at = patch_view.ops_start
+    for i in 0..patch_view.section_count {
+        let op = patch_frame[at]
+        at += 1
+        if op == OP_SAME {
+            let sp = base_view.section_spans[i]
+            let expanded = if borrow_base {
+                expand_range(base_frame, sp.0, sp.1, base_frame, symbols, mut result)
+            } else {
+                expand_range(base_frame, sp.0, sp.1, patch_frame, symbols, mut result)
+            }
+            if not expanded { return none }
+        } else if op == OP_BASE {
+            let idx = usize(u32_le(patch_frame, at))
+            at += 4
+            let sp = base_view.section_spans[idx]
+            let expanded = if borrow_base {
+                expand_range(base_frame, sp.0, sp.1, base_frame, symbols, mut result)
+            } else {
+                expand_range(base_frame, sp.0, sp.1, patch_frame, symbols, mut result)
+            }
+            if not expanded { return none }
+        } else {
+            let sec_len = usize(u32_le(patch_frame, at))
+            at += 4
+            let expanded = if borrow_base {
+                expand_range(patch_frame, at, at + sec_len, base_frame, symbols, mut result)
+            } else {
+                expand_range(patch_frame, at, at + sec_len, patch_frame, symbols, mut result)
+            }
+            if not expanded { return none }
+            at += sec_len
+        }
+    }
+    if patch_view.rest_end - cut > MAX_RAW - result.len() { return none }
+    result.extend(patch_frame[cut..patch_view.rest_end])
+    return some(result)
+}
