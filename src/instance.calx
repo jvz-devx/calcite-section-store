@@ -48,12 +48,11 @@ pub enum InstanceRead {
 
 /// Revision-aware op result per `docs/plugins/STORAGE.md` (D2281).
 /// Never returned as a negative ABI status (which triggers host auto-disable).
+/// Redelivery of an already stored matching revision returns `Accepted(cur)`.
 pub enum OpResult {
-    /// Save or delete accepted at `rev`.
+    /// Save or delete accepted (or idempotently redelivered) at `rev`.
     Accepted(u64)
-    /// Redelivery of an already stored revision `rev` (no-op).
-    Idempotent(u64)
-    /// Stale `base_rev`; current stored revision is `current`.
+    /// Stale `base_rev`, or mismatched op kind at `current`; nothing changed.
     Conflict(u64)
     /// Storage corruption detected; record stayed untouched.
     Corrupt(String)
@@ -140,6 +139,8 @@ impl DimensionStore {
 
     /// Saves a batch of `(x, z, nbt)` records for `kind`, returning one
     /// `String?` result per entry (`none` = ok, `some(reason)` = refused).
+    /// Duplicate keys within one batch are rejected across all of that key's
+    /// entries (`STORAGE.md` D2281) while valid siblings still apply.
     pub fn save(mut self, kind: RecordKind, records: List<(i32, i32, List<u8>)>) -> List<String?> {
         var results = List<String?>()
         results.reserve(records.len())
@@ -147,24 +148,31 @@ impl DimensionStore {
             for _ in 0..records.len() { results.push(some(String("store is closed"))) }
             return results
         }
-        var seen = LinkedMap<i64, bool>()
+        var counts = LinkedMap<i64, usize>()
+        for rec in records {
+            let key = pack_pos(rec.0, rec.1)
+            if counts.contains(key) {
+                counts[key] += 1
+            } else {
+                counts.insert(key, 1)
+            }
+        }
         for rec in records {
             let x = rec.0
             let z = rec.1
-            if rec.2.is_empty() {
-                results.push(some(String("empty save payload refused; use delete for entities")))
+            let key = pack_pos(x, z)
+            if counts[key] > 1 {
+                results.push(some("conflict: duplicate key ({x}, {z}) in batch"))
                 continue
             }
-            let key = pack_pos(x, z)
-            if seen.contains(key) {
-                results.push(some("conflict: duplicate key ({x}, {z}) in batch"))
+            if rec.2.is_empty() {
+                results.push(some(String("empty save payload refused; use delete for entities")))
                 continue
             }
             if boundaries(rec.2) == none {
                 results.push(some("corrupt: invalid NBT compound for ({x}, {z})"))
                 continue
             }
-            seen.insert(key, true)
             match kind {
                 RecordKind.Chunk => self.chunks.stage_save(x, z, rec.2.copy()),
                 RecordKind.Entities => self.entities.stage_save(x, z, rec.2.copy()),
@@ -333,7 +341,7 @@ fn save_checked_on(store: mut SectionStore, x: i32, z: i32, base_rev: u64, new_r
         err(e) => return OpResult.Corrupt("revision lookup ({x}, {z}) failed: {e}"),
     }
     if cur == new_rev and not tomb {
-        return OpResult.Idempotent(cur)
+        return OpResult.Accepted(cur)
     }
     if cur != base_rev {
         return OpResult.Conflict(cur)
@@ -348,7 +356,7 @@ fn delete_checked_on(store: mut SectionStore, x: i32, z: i32, base_rev: u64, new
         err(e) => return OpResult.Corrupt("revision lookup ({x}, {z}) failed: {e}"),
     }
     if cur == new_rev and tomb {
-        return OpResult.Idempotent(cur)
+        return OpResult.Accepted(cur)
     }
     if cur != base_rev {
         return OpResult.Conflict(cur)

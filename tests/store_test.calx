@@ -200,20 +200,23 @@ fn test_dimension_store() {
     match ds.load(RecordKind.Entities, 0, 0) { InstanceRead.Absent => {}, _ => panic("expected absent entities") }
     match ds.load(RecordKind.Poi, 0, 0) { InstanceRead.Absent => {}, _ => panic("expected absent poi") }
 
-    // Batch save: rejects empty payload and duplicate key per-record without failing valid siblings.
+    // Batch save: rejects empty payload and ALL entries of a duplicate key without failing valid siblings.
     let c0 = make_chunk_nbt(0, 0, 1)
     let c1 = make_chunk_nbt(-1, -1, 1)
     let chunk_res = ds.save(RecordKind.Chunk, [
         (0, 0, c0.copy()),
         (1, 0, []),
-        (0, 0, make_chunk_nbt(0, 0, 2)),
+        (2, 0, make_chunk_nbt(2, 0, 1)),
+        (2, 0, make_chunk_nbt(2, 0, 2)),
         (-1, -1, c1.copy()),
     ])
-    if chunk_res.len() != 4 { panic("wrong result count") }
+    if chunk_res.len() != 5 { panic("wrong result count") }
     if chunk_res[0] != none { panic("valid chunk 0 rejected") }
     if chunk_res[1] == none { panic("empty chunk save accepted") }
-    if chunk_res[2] == none { panic("duplicate key accepted") }
-    if chunk_res[3] != none { panic("valid chunk -1,-1 rejected") }
+    if chunk_res[2] == none { panic("first duplicate key entry must be rejected") }
+    if chunk_res[3] == none { panic("second duplicate key entry must be rejected") }
+    if chunk_res[4] != none { panic("valid chunk -1,-1 rejected") }
+    match ds.load(RecordKind.Chunk, 2, 0) { InstanceRead.Absent => {}, _ => panic("duplicate key entry was applied") }
 
     let ent0 = make_aux_nbt("Entities", 3)
     let poi0 = make_aux_nbt("Sections", 2)

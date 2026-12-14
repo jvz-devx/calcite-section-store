@@ -339,14 +339,14 @@ fn test_revisions_and_tombstones_across_compaction() {
     let e1 = make_entity_nbt(4)
     let e2 = make_entity_nbt(9)
 
-    // Chunk save CAS: 0->1 accepted, 0->1 redelivery idempotent, 0->2 conflict, 1->2 accepted.
+    // Chunk save CAS: 0->1 accepted, 0->1 redelivery accepted (idempotent), 0->2 conflict, 1->2 accepted.
     match ds.save_checked(RecordKind.Chunk, 0, 0, 0, 1, c1.copy()) {
         OpResult.Accepted(r) => if r != 1 { panic("expected rev 1") },
         _ => panic("save 0->1 should be accepted"),
     }
     match ds.save_checked(RecordKind.Chunk, 0, 0, 0, 1, c1.copy()) {
-        OpResult.Idempotent(r) => if r != 1 { panic("expected idempotent rev 1") },
-        _ => panic("redelivery 0->1 should be idempotent"),
+        OpResult.Accepted(r) => if r != 1 { panic("expected accepted redelivery rev 1") },
+        _ => panic("redelivery 0->1 should return Accepted(1)"),
     }
     match ds.save_checked(RecordKind.Chunk, 0, 0, 0, 2, c2.copy()) {
         OpResult.Conflict(cur) => if cur != 1 { panic("expected conflict cur=1") },
@@ -368,6 +368,11 @@ fn test_revisions_and_tombstones_across_compaction() {
     match ds.delete_checked(RecordKind.Chunk, 0, 0, 2, 3) { OpResult.Permanent(_) => {}, _ => panic("chunk delete must be permanent") }
     match ds.delete_checked(RecordKind.Poi, 0, 0, 0, 1) { OpResult.Permanent(_) => {}, _ => panic("poi delete must be permanent") }
 
+    // Delete colliding with a live record at rev 1 MUST conflict (not accepted!).
+    match ds.delete_checked(RecordKind.Entities, 2, 3, 0, 1) {
+        OpResult.Conflict(cur) => if cur != 1 { panic("expected conflict cur=1") },
+        _ => panic("delete colliding with live rev 1 must conflict"),
+    }
     // Stale base delete conflicts.
     match ds.delete_checked(RecordKind.Entities, 2, 3, 0, 2) {
         OpResult.Conflict(cur) => if cur != 1 { panic("expected conflict cur=1") },
@@ -378,12 +383,12 @@ fn test_revisions_and_tombstones_across_compaction() {
         OpResult.Accepted(2) => {},
         _ => panic("delete 1->2 failed"),
     }
-    // Redelivered delete 1->2 is idempotent.
+    // Redelivered delete 1->2 returns Accepted(2).
     match ds.delete_checked(RecordKind.Entities, 2, 3, 1, 2) {
-        OpResult.Idempotent(2) => {},
-        _ => panic("redelivered delete 1->2 should be idempotent"),
+        OpResult.Accepted(2) => {},
+        _ => panic("redelivered delete 1->2 should return Accepted(2)"),
     }
-    // Save at rev 2 against a tombstone at rev 2 MUST conflict (not idempotent!).
+    // Save at rev 2 against a tombstone at rev 2 MUST conflict (not accepted!).
     match ds.save_checked(RecordKind.Entities, 2, 3, 1, 2, e1.copy()) {
         OpResult.Conflict(2) => {},
         _ => panic("save colliding with tombstone rev 2 must conflict"),
@@ -419,8 +424,8 @@ fn test_revisions_and_tombstones_across_compaction() {
         _ => panic("stale save base=1 did not see tombstone rev=2 after compaction"),
     }
     match ds2.delete_checked(RecordKind.Entities, 2, 3, 1, 2) {
-        OpResult.Idempotent(2) => {},
-        _ => panic("redelivered delete after compaction should be idempotent"),
+        OpResult.Accepted(2) => {},
+        _ => panic("redelivered delete after compaction should return Accepted(2)"),
     }
     // Revival with matching base_rev=2 succeeds at rev 3.
     match ds2.save_checked(RecordKind.Entities, 2, 3, 2, 3, e2.copy()) {
