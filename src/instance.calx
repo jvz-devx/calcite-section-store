@@ -1,0 +1,255 @@
+/// Persistent per-(world, dimension) storage instance matching Calcite's
+/// `storage.store.StorageInstance` contract (CAL-1716, D2281 / D2290).
+///
+/// Manages all three record kinds (`Chunk`, `Entities`, `Poi`) inside one
+/// store root without spawning worker threads (`workers = 1`) or calling
+/// wall-clock host functions (`now = 0`), ready to sit directly behind
+/// `StoreService` once plugin storage wiring lands. Zero `unsafe`.
+module src.instance
+
+import src.codec.{pack_pos}
+import src.nbt_scan.{boundaries}
+import src.store.{SectionStore, StoreConfig}
+
+/// A kind of record, matching `storage.store.RecordKind` in Calcite.
+pub enum RecordKind {
+    /// A chunk, `region/`.
+    Chunk
+    /// A chunk's entities, `entities/`.
+    Entities
+    /// A chunk's points of interest, `poi/`.
+    Poi
+}
+
+impl RecordKind {
+    pub fn folder(self) -> str {
+        return match self {
+            RecordKind.Chunk => "region",
+            RecordKind.Entities => "entities",
+            RecordKind.Poi => "poi",
+        }
+    }
+}
+
+/// Identifies one world and dimension, matching `storage.store.StoreId`.
+pub struct StoreId {
+    pub world: String
+    pub dimension: String
+}
+
+/// Result of `DimensionStore.load`, matching `storage.store.InstanceRead`.
+/// Corruption is always reported as `Corrupt`, never silently turned into `Absent`.
+pub enum InstanceRead {
+    Absent
+    Present(List<u8>)
+    Corrupt(String)
+}
+
+/// Structured op-result error class per `docs/plugins/STORAGE.md` (D2281).
+/// Never returned as a negative ABI status (which triggers host auto-disable).
+pub enum OpErrorKind {
+    Corrupt
+    Transient
+    Permanent
+    Conflict
+}
+
+fn empty_store(folder: String, use_binary: bool, sync: bool, base_cache_mb: usize) -> SectionStore {
+    return SectionStore.new(folder, StoreConfig {
+        use_binary: use_binary,
+        workers: 1,
+        sync: sync,
+        base_cache_mb: base_cache_mb,
+    })
+}
+
+pub struct DimensionStore {
+    root: String
+    sync: bool
+    use_binary: bool
+    base_cache_mb: usize
+    batching: bool = true
+    opened: bool = false
+    id: StoreId? = none
+    chunks: SectionStore
+    entities: SectionStore
+    poi: SectionStore
+}
+
+impl DimensionStore {
+    /// Creates a closed instance rooted at `root`. Memory stays empty until
+    /// `open` is called, and `workers` is pinned to `1` so plugin calls never
+    /// spawn `std.pool.Pool` threads.
+    pub fn new(root: String, sync: bool = true, use_binary: bool = false, base_cache_mb: usize = 64) -> DimensionStore {
+        return DimensionStore {
+            root: root.copy(),
+            sync: sync,
+            use_binary: use_binary,
+            base_cache_mb: base_cache_mb,
+            chunks: empty_store("{root}/region", use_binary, sync, base_cache_mb),
+            entities: empty_store("{root}/entities", false, sync, 8),
+            poi: empty_store("{root}/poi", false, sync, 8),
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.opened
+    }
+
+    /// Opens the store for `id`. Starts with empty caches/indexes and rebuilds
+    /// lazily from `.cnr` files on disk.
+    pub fn open(mut self, id: own StoreId) -> String? {
+        if self.opened {
+            return some(String("store is already open"))
+        }
+        if id.world.is_empty() {
+            return some(String("world name must not be empty"))
+        }
+        self.chunks = empty_store("{self.root}/region", self.use_binary, self.sync, self.base_cache_mb)
+        self.entities = empty_store("{self.root}/entities", false, self.sync, 8)
+        self.poi = empty_store("{self.root}/poi", false, self.sync, 8)
+        self.id = some(id)
+        self.opened = true
+        return none
+    }
+
+    /// This provider supports multi-record batches (`StorageInstance.batches`).
+    pub fn batches(self) -> bool {
+        return self.batching
+    }
+
+    /// Loads one record of `kind` at `(x, z)`.
+    pub fn load(mut self, kind: RecordKind, x: i32, z: i32) -> InstanceRead {
+        if not self.opened {
+            return InstanceRead.Corrupt(String("store is closed"))
+        }
+        return match kind {
+            RecordKind.Chunk => load_from(mut self.chunks, x, z),
+            RecordKind.Entities => load_from(mut self.entities, x, z),
+            RecordKind.Poi => load_from(mut self.poi, x, z),
+        }
+    }
+
+    /// Saves a batch of `(x, z, nbt)` records for `kind`, returning one
+    /// `String?` result per entry (`none` = ok, `some(reason)` = refused).
+    ///
+    /// Enforces Calcite `StorageInstance` rules:
+    /// - Empty bytes are refused (never treated as a delete).
+    /// - Invalid NBT is refused without failing sibling records.
+    /// - Repeated keys in the same batch are refused as conflicts.
+    pub fn save(mut self, kind: RecordKind, records: List<(i32, i32, List<u8>)>) -> List<String?> {
+        var results = List<String?>()
+        results.reserve(records.len())
+        if not self.opened {
+            for _ in 0..records.len() { results.push(some(String("store is closed"))) }
+            return results
+        }
+        var seen = LinkedMap<i64, bool>()
+        for rec in records {
+            let x = rec.0
+            let z = rec.1
+            if rec.2.is_empty() {
+                results.push(some(String("empty save payload refused; use delete for entities")))
+                continue
+            }
+            let key = pack_pos(x, z)
+            if seen.contains(key) {
+                results.push(some("conflict: duplicate key ({x}, {z}) in batch"))
+                continue
+            }
+            if boundaries(rec.2) == none {
+                results.push(some("corrupt: invalid NBT compound for ({x}, {z})"))
+                continue
+            }
+            seen.insert(key, true)
+            match kind {
+                RecordKind.Chunk => self.chunks.stage_save(x, z, rec.2.copy()),
+                RecordKind.Entities => self.entities.stage_save(x, z, rec.2.copy()),
+                RecordKind.Poi => self.poi.stage_save(x, z, rec.2.copy()),
+            }
+            results.push(none)
+        }
+        return results
+    }
+
+    /// Deletes one record of `kind` at `(x, z)`.
+    /// Per Calcite `StorageInstance` rules, only `RecordKind.Entities` may be deleted.
+    pub fn delete(mut self, kind: RecordKind, x: i32, z: i32) -> String? {
+        if not self.opened {
+            return some(String("store is closed"))
+        }
+        return match kind {
+            RecordKind.Entities => {
+                self.entities.stage_delete(x, z)
+                none
+            },
+            RecordKind.Chunk => some(String("delete is refused for chunk records")),
+            RecordKind.Poi => some(String("delete is refused for POI records")),
+        }
+    }
+
+    /// Returns the 16 × `u64` presence bitmap for `(rx, rz)` of `kind`.
+    pub fn presence(mut self, kind: RecordKind, rx: i32, rz: i32) -> List<u64> {
+        if not self.opened {
+            return [0u64; 16]
+        }
+        return match kind {
+            RecordKind.Chunk => match self.chunks.presence(rx, rz) { ok(b) => b, err(_) => [0u64; 16] },
+            RecordKind.Entities => match self.entities.presence(rx, rz) { ok(b) => b, err(_) => [0u64; 16] },
+            RecordKind.Poi => match self.poi.presence(rx, rz) { ok(b) => b, err(_) => [0u64; 16] },
+        }
+    }
+
+    /// Returns sorted `(rx, rz)` coordinates of all regions holding at least one
+    /// live record of `kind`.
+    pub fn regions(mut self, kind: RecordKind) -> List<(i32, i32)> {
+        if not self.opened {
+            return []
+        }
+        return match kind {
+            RecordKind.Chunk => match self.chunks.regions() { ok(r) => r, err(_) => [] },
+            RecordKind.Entities => match self.entities.regions() { ok(r) => r, err(_) => [] },
+            RecordKind.Poi => match self.poi.regions() { ok(r) => r, err(_) => [] },
+        }
+    }
+
+    /// Makes all staged writes and tombstones across all three kinds durable.
+    pub fn flush(mut self) -> String? {
+        if not self.opened {
+            return some(String("store is closed"))
+        }
+        var first_err: String? = none
+        match self.chunks.flush(0) {
+            ok => {},
+            err(e) => if first_err == none { first_err = some("chunk flush failed: {e}") },
+        }
+        match self.entities.flush(0) {
+            ok => {},
+            err(e) => if first_err == none { first_err = some("entity flush failed: {e}") },
+        }
+        match self.poi.flush(0) {
+            ok => {},
+            err(e) => if first_err == none { first_err = some("poi flush failed: {e}") },
+        }
+        return first_err
+    }
+
+    /// Flushes and closes every open `.cnr` handle, clearing all in-memory state.
+    pub fn close(mut self) {
+        if not self.opened { return }
+        _ = self.flush()
+        match self.chunks.close() { ok => {}, err(_) => {} }
+        match self.entities.close() { ok => {}, err(_) => {} }
+        match self.poi.close() { ok => {}, err(_) => {} }
+        self.id = none
+        self.opened = false
+    }
+}
+
+fn load_from(store: mut SectionStore, x: i32, z: i32) -> InstanceRead {
+    return match store.load(x, z) {
+        ok(some(bytes)) => InstanceRead.Present(bytes),
+        ok(none) => InstanceRead.Absent,
+        err(e) => InstanceRead.Corrupt("read ({x}, {z}) failed: {e}"),
+    }
+}

@@ -4,10 +4,10 @@
 module src.store
 
 import std.bytes.{i32_le, put_i32_le, put_u32_le, u32_le}
-import std.fs.{FsError, Kind, kind, make_dir_all, open, read, remove_file}
+import std.fs.{FsError, Kind, is_dir, kind, list as list_dir, make_dir_all, open, read, remove_file}
 import std.pool.{Pool}
 import src.codec.{Records, load as decode_chunk, pack_pos}
-import src.region.{BaseCache, ChunkWrite, RegionFile, chunk_slot, open_existing, open_or_new, region_coords}
+import src.region.{BaseCache, ChunkWrite, RegionFile, chunk_slot, open_existing, open_or_new, parse_region_file_name, region_coords}
 
 pub const MAX_OPEN_REGIONS: usize = 256
 const STAGE_MAGIC: u32 = 0x47545343
@@ -54,6 +54,79 @@ impl SectionStore {
 
     pub fn pending_count(self) -> usize {
         return self.pending.len()
+    }
+
+    /// 16 × `u64` presence bitmap for region `(rx, rz)`, combining durable `.cnr`
+    /// slots with any staged writes or tombstones in `self.pending`.
+    pub fn presence(mut self, rx: i32, rz: i32) -> List<u64> ! FsError {
+        if self.blocked { fail FsError.BadPath }
+        var bits: List<u64> = [0u64; 16]
+        let rkey = pack_pos(rx, rz)
+        if let rf = try self.find(rx, rz, false) {
+            bits = rf.presence_bits()
+            self.kept.insert_first(rkey, Kept.Open(rf))
+        }
+        for (_, w) in self.pending {
+            let (wrx, wrz) = region_coords(w.x, w.z)
+            if wrx == rx and wrz == rz {
+                let slot = chunk_slot(w.x, w.z)
+                let mask = 1u64 << (slot & 63)
+                if w.nbt != none {
+                    bits[slot >> 6] |= mask
+                } else {
+                    bits[slot >> 6] &= (0xFFFFFFFFFFFFFFFFu64 ^ mask)
+                }
+            }
+        }
+        return bits
+    }
+
+    /// Lists every region `(rx, rz)` that currently holds at least one live chunk
+    /// (on disk or staged in memory), sorted deterministically by `(rx, rz)`.
+    pub fn regions(mut self) -> List<(i32, i32)> ! FsError {
+        if self.blocked { fail FsError.BadPath }
+        var candidates = LinkedMap<i64, (i32, i32)>()
+        if is_dir(self.folder) {
+            let names = try list_dir(self.folder)
+            for name in names {
+                if let (rx, rz) = parse_region_file_name(name) {
+                    candidates.insert(pack_pos(rx, rz), (rx, rz))
+                }
+            }
+        }
+        for (_, w) in self.pending {
+            if w.nbt != none {
+                let (rx, rz) = region_coords(w.x, w.z)
+                candidates.insert(pack_pos(rx, rz), (rx, rz))
+            }
+        }
+        var active = List<(i32, i32)>()
+        for (_, pair) in candidates {
+            let bits = try self.presence(pair.0, pair.1)
+            var any = false
+            for word in bits {
+                if word != 0 {
+                    any = true
+                    break
+                }
+            }
+            if any { active.push(pair) }
+        }
+        // Deterministic sort by (rx, rz).
+        var i = 1usize
+        while i < active.len() {
+            let cur = active[i]
+            var j = i
+            while j > 0 {
+                let prev = active[j - 1]
+                if prev.0 < cur.0 or (prev.0 == cur.0 and prev.1 <= cur.1) { break }
+                active[j] = prev
+                j -= 1
+            }
+            active[j] = cur
+            i += 1
+        }
+        return active
     }
 
     /// Loads raw chunk NBT: checks staged writes first, then reads from the

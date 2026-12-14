@@ -59,6 +59,7 @@ static int32_t mock_provider_claim(void* h, uint64_t ctx, uint32_t provider, con
     MockHost* m = (MockHost*)h;
     assert(provider == 1u); /* PROVIDER_CHUNK_STORAGE */
     assert(mode == CALCITE_V1_PROVIDER_MODE_REPLACE);
+    assert(len == 0); /* Claim "" once; worlds are pinned explicitly (STORAGE.md D2281) */
     m->next_claim++;
     m->claim_count++;
     *out = m->next_claim;
@@ -108,9 +109,10 @@ static int32_t mock_invocation_output(void* h, uint64_t ctx, const uint8_t* data
 }
 
 static int32_t mock_server_now_millis(void* h, uint64_t ctx, int64_t* out) {
-    (void)h; (void)ctx;
-    *out = 1765641600000LL;
-    return CALCITE_V1_STATUS_OK;
+    (void)h; (void)ctx; (void)out;
+    /* server_now_millis is disallowed in worldgen scope; plugin must never call it. */
+    assert(0 && "plugin must not call server_now_millis");
+    return CALCITE_V1_STATUS_UNSUPPORTED;
 }
 
 static void put_u16_be(uint8_t** p, uint16_t v) {
@@ -201,7 +203,7 @@ int main(int argc, char** argv) {
     MockHost state;
     memset(&state, 0, sizeof(state));
     snprintf(state.config_toml, sizeof(state.config_toml),
-             "data_dir = \"%s\"\ndimensions = [\"minecraft:overworld\"]\nmode = \"nbt\"\nworkers = 2\nsync = true\n",
+             "data_dir = \"%s\"\nmode = \"nbt\"\nsync = true\n",
              tmpdir);
 
     CalciteHostV1 host;
@@ -293,8 +295,26 @@ int main(int argc, char** argv) {
     assert(p_call(10, CALCITE_V1_CALL_KIND_PROVIDER, claim, 12) == CALCITE_V1_STATUS_OK);
     assert(state.output_len == nbt2_len && memcmp(state.output, nbt2, nbt2_len) == 0);
 
+    /* 5b. Corrupt .cnr file on OP_LOAD must NOT return a negative ABI status (no auto-disable). */
+    {
+        char rpath[512];
+        snprintf(rpath, sizeof(rpath), "%s/default/region/r.0.-1.cnr", tmpdir);
+        FILE* f = fopen(rpath, "r+b");
+        assert(f != NULL);
+        uint8_t zero[64];
+        memset(zero, 0xA5, sizeof(zero));
+        assert(fseek(f, 0, SEEK_SET) == 0 && fwrite(zero, 1, sizeof(zero), f) == sizeof(zero));
+        assert(fseek(f, 37120, SEEK_SET) == 0 && fwrite(zero, 1, sizeof(zero), f) == sizeof(zero));
+        fclose(f);
+        free(state.output); state.output = NULL; state.output_len = 0;
+        state.input = load_req;
+        state.input_len = sizeof(load_req);
+        assert(p_call(11, CALCITE_V1_CALL_KIND_PROVIDER, claim, 12) == CALCITE_V1_STATUS_OK);
+        assert(state.output_len == 0);
+    }
+
     /* 6. Unload flushes cleanly. */
-    assert(p_unload(11) == CALCITE_V1_STATUS_OK);
+    assert(p_unload(12) == CALCITE_V1_STATUS_OK);
     if (p_shutdown) p_shutdown();
 
     free(save1);

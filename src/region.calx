@@ -30,6 +30,51 @@ pub fn region_file_name(rx: i32, rz: i32) -> String {
     return "r.{rx}.{rz}.cnr"
 }
 
+fn parse_i32_part(s: String) -> i32? {
+    if s.is_empty() { return none }
+    var i = 0usize
+    var neg = false
+    if s.byte_at(0) == 45 {
+        if s.len() == 1 { return none }
+        neg = true
+        i = 1
+    }
+    var acc = 0i64
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 or b > 57 { return none }
+        acc = acc * 10 + i64(b - 48)
+        if acc > 2147483648i64 { return none }
+        i += 1
+    }
+    let val = if neg { -acc } else { acc }
+    if val < -2147483648i64 or val > 2147483647i64 { return none }
+    return some(i32.wrap(val))
+}
+
+/// Parses `r.<rx>.<rz>.cnr` into `(rx, rz)`, rejecting temp/pending or malformed names.
+pub fn parse_region_file_name(name: String) -> (i32, i32)? {
+    if name.len() < 9 { return none }
+    if name.byte_at(0) != 114 or name.byte_at(1) != 46 { return none }
+    let end = name.len()
+    if name.byte_at(end - 4) != 46 or name.byte_at(end - 3) != 99 or name.byte_at(end - 2) != 110 or name.byte_at(end - 1) != 114 {
+        return none
+    }
+    var dot = 0usize
+    for i in 2usize..(end - 4) {
+        if name.byte_at(i) == 46 {
+            if dot != 0 { return none }
+            dot = i
+        }
+    }
+    if dot <= 2 or dot + 1 >= end - 4 { return none }
+    let xs = name[2..dot]
+    let zs = name[(dot + 1)..(end - 4)]
+    let rx = parse_i32_part(xs) else return none
+    let rz = parse_i32_part(zs) else return none
+    return some((rx, rz))
+}
+
 fn slot_off(i: usize) -> usize { return 32 + i * ENTRY_SIZE }
 fn units(n: usize) -> usize { return (n + UNIT - 1) / UNIT }
 fn data_offset(start_unit: u32) -> u64 { return u64(HEADER_SIZE) + u64(start_unit - 1) * u64(UNIT) }
@@ -313,6 +358,25 @@ impl RegionFile {
 
     pub fn has(self, i: usize) -> bool { return u32_le(self.table, slot_off(i)) != 0 }
     pub fn timestamp(self, i: usize) -> i32 { return i32.wrap(u32_le(self.table, slot_off(i) + 32)) }
+
+    /// 16 × `u64` presence bitmap matching Calcite's `StorageInstance.presence`
+    /// (`bit = local_x + local_z * 32`).
+    pub fn presence_bits(self) -> List<u64> {
+        var bits: List<u64> = [0u64; 16]
+        for i in 0..1024usize {
+            if u32_le(self.table, slot_off(i)) != 0 {
+                bits[i >> 6] |= 1u64 << (i & 63)
+            }
+        }
+        return bits
+    }
+
+    pub fn has_any(self) -> bool {
+        for i in 0..1024usize {
+            if u32_le(self.table, slot_off(i)) != 0 { return true }
+        }
+        return false
+    }
 
     pub fn read_records(self, i: usize) -> Records? ! FsError {
         let at = slot_off(i)

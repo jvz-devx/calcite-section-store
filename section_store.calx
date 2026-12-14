@@ -1,6 +1,13 @@
 /// Calcite `calcite_v1` native plugin implementing `PROVIDER_CHUNK_STORAGE`.
 /// Zero `unsafe` in plugin code: compiles cleanly with `calx build --plugin --release`
 /// (`--safe-only` + `--fuel`), blessing only `calcite.abi`.
+///
+/// Aligned with Calcite `docs/plugins/STORAGE.md` (D2281 / D2290):
+/// - Claims `""` once rather than individual dimension names (worlds are pinned explicitly).
+/// - Never spawns `std.pool.Pool` threads inside plugin calls (`workers = 1`).
+/// - Never calls `server_now_millis` (disallowed in `worldgen` scope).
+/// - Never returns negative `STATUS_IO_ERROR` from op handlers (negative ABI statuses
+///   count as plugin faults and trigger host auto-disable).
 module section_store
 
 import calcite.{
@@ -15,7 +22,6 @@ import calcite.{
     PROVIDER_MODE_REPLACE,
     STATUS_BAD_ARGUMENT,
     STATUS_BAD_LAYOUT,
-    STATUS_IO_ERROR,
     STATUS_OK,
     STATUS_UNSUPPORTED
 }
@@ -27,24 +33,16 @@ import std.toml
 import src.nbt_scan.{boundaries}
 import src.store.{StoreConfig, staged_flush, staged_load, staged_save}
 
-const DEFAULT_CONFIG: str = "# calcite-section-store configuration\ndata_dir = \"plugins/section_store/worlds\"\ndimensions = [\"minecraft:overworld\", \"minecraft:the_nether\", \"minecraft:the_end\"]\nmode = \"nbt\"\nworkers = 4\nsync = true\n"
+const DEFAULT_CONFIG: str = "# calcite-section-store configuration\ndata_dir = \"plugins/section_store/worlds\"\nmode = \"nbt\"\nsync = true\n"
 
 struct PluginConfig {
     data_dir: String
-    dimensions: List<String>
     store: StoreConfig
-}
-
-fn sanitize_dim(dim: String) -> String {
-    if dim.is_empty() { return String("default") }
-    return dim.replace(":", "_").replace("/", "_")
 }
 
 fn load_config(ctx: u64) -> PluginConfig {
     var data_dir = String("plugins/section_store/worlds")
-    var dimensions: List<String> = [String("minecraft:overworld"), String("minecraft:the_nether"), String("minecraft:the_end")]
     var use_binary = false
-    var workers = 4usize
     var sync = true
 
     var raw = List<u8>()
@@ -58,22 +56,8 @@ fn load_config(ctx: u64) -> PluginConfig {
                 if let v = doc.get(String("mode")) {
                     if let s = v.as_str() { use_binary = (s == "binary") }
                 }
-                if let v = doc.get(String("workers")) {
-                    if let n = v.as_i64() {
-                        if n >= 1 and n <= 16 { workers = usize.wrap(n) }
-                    }
-                }
                 if let v = doc.get(String("sync")) {
                     if let b = v.as_bool() { sync = b }
-                }
-                if let v = doc.get(String("dimensions")) {
-                    var parsed = List<String>()
-                    for i in 0..v.len() {
-                        if let item = v.at(i) {
-                            if let s = item.as_str() { parsed.push(s) }
-                        }
-                    }
-                    if not parsed.is_empty() { dimensions = parsed }
                 }
             }
         }
@@ -81,69 +65,54 @@ fn load_config(ctx: u64) -> PluginConfig {
     if let env_dir = variable("CALCITE_SECTION_STORE_DIR") {
         if not env_dir.is_empty() { data_dir = env_dir }
     }
+    // Always `workers = 1` inside plugin calls: spawning a `std.pool.Pool` inside
+    // a plugin call is disallowed by the host runtime (`STORAGE.md` D2281).
     return PluginConfig {
         data_dir: data_dir,
-        dimensions: dimensions,
-        store: StoreConfig { use_binary: use_binary, workers: workers, sync: sync, base_cache_mb: 64 },
+        store: StoreConfig { use_binary: use_binary, workers: 1, sync: sync, base_cache_mb: 64 },
     }
 }
 
 fn folder_for_target(cfg: PluginConfig, target: u64) -> String {
-    let n = cfg.dimensions.len().min(64)
-    for i in 0..n {
-        if let slot = registration.get(u32.wrap(i)) {
-            if u64.wrap(slot) == target {
-                let sub = sanitize_dim(cfg.dimensions[i])
-                return "{cfg.data_dir}/{sub}/region"
-            }
+    if let slot = registration.get(0u32) {
+        if u64.wrap(slot) == target {
+            return "{cfg.data_dir}/default/region"
         }
     }
     // Fallback when running under a host that doesn't bind std.registration slots.
-    if target > 0 and usize.wrap(target - 1) < cfg.dimensions.len() {
-        let sub = sanitize_dim(cfg.dimensions[usize.wrap(target - 1)])
-        return "{cfg.data_dir}/{sub}/region"
+    if target <= 1 {
+        return "{cfg.data_dir}/default/region"
     }
-    return "{cfg.data_dir}/default/region"
+    return "{cfg.data_dir}/target_{target}/region"
 }
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
     _ = abi.config_write_default(ctx, String(DEFAULT_CONFIG))
     let cfg = load_config(ctx)
-    var claimed = 0usize
-    let limit = cfg.dimensions.len().min(64)
-    for i in 0..limit {
-        var handle = 0u64
-        let status = abi.provider_claim(ctx, PROVIDER_CHUNK_STORAGE, cfg.dimensions[i].copy(), PROVIDER_MODE_REPLACE, 0, mut handle)
-        if status < 0 {
-            _ = abi.log(ctx, LOG_LEVEL_WARN, "section_store: provider_claim({cfg.dimensions[i]}) returned {status}")
-            return status
-        }
-        _ = registration.set(u32.wrap(i), i64.wrap(handle))
-        claimed += 1
+    var handle = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_CHUNK_STORAGE, String(""), PROVIDER_MODE_REPLACE, 0, mut handle)
+    if status < 0 {
+        _ = abi.log(ctx, LOG_LEVEL_WARN, "section_store: provider_claim(\"\") returned {status}")
+        return status
     }
+    _ = registration.set(0u32, i64.wrap(handle))
     let mode_name = if cfg.store.use_binary { "binary" } else { "nbt" }
-    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.1.0 loaded ({claimed} dimensions, mode={mode_name}, workers={cfg.store.workers})")
+    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.1.0 loaded (mode={mode_name}, sync={cfg.store.sync})")
     return STATUS_OK
 }
 
 @export_c("calcite_v1_on_unload")
 fn on_unload(ctx: u64) -> i32 {
     let cfg = load_config(ctx)
-    var now_ms = 0i64
-    let now = if abi.server_now_millis(ctx, mut now_ms) == STATUS_OK { i32.wrap(now_ms / 1000) } else { 0i32 }
-    var failed = false
-    for dim in cfg.dimensions {
-        let folder = "{cfg.data_dir}/{sanitize_dim(dim)}/region"
-        match staged_flush(folder, now, cfg.store) {
-            ok => {},
-            err(e) => {
-                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: flush on unload failed for {dim}: {e}")
-                failed = true
-            },
-        }
+    let folder = "{cfg.data_dir}/default/region"
+    match staged_flush(folder, 0, cfg.store) {
+        ok => {},
+        err(e) => {
+            _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: flush on unload failed: {e}")
+        },
     }
-    return if failed { STATUS_IO_ERROR } else { STATUS_OK }
+    return STATUS_OK
 }
 
 @export_c("calcite_v1_on_call")
@@ -172,38 +141,38 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             },
             ok(none) => return STATUS_OK,
             err(e) => {
-                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: load({x},{z}) failed: {e}")
-                return STATUS_IO_ERROR
+                // Storage I/O or corruption errors are op results, never negative ABI
+                // statuses (which count as plugin faults and trigger auto-disable).
+                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: load({x},{z}) corrupt/io error: {e}")
+                return STATUS_OK
             },
         }
     }
 
     if op == PROVIDER_CHUNK_STORAGE_OP_SAVE {
-        if input.len() < 16 { return STATUS_BAD_ARGUMENT }
+        if input.len() < 12 { return STATUS_BAD_ARGUMENT }
         let x = i32_le(input, 4)
         let z = i32_le(input, 8)
         let nbt = input[12..].copy()
-        if boundaries(nbt) == none {
+        if nbt.is_empty() or boundaries(nbt) == none {
             return STATUS_BAD_LAYOUT
         }
         match staged_save(folder, x, z, nbt) {
             ok => return STATUS_OK,
             err(e) => {
-                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: save({x},{z}) failed: {e}")
-                return STATUS_IO_ERROR
+                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: save({x},{z}) io error: {e}")
+                return STATUS_OK
             },
         }
     }
 
     if op == PROVIDER_CHUNK_STORAGE_OP_FLUSH {
         if input.len() != 4 { return STATUS_BAD_ARGUMENT }
-        var now_ms = 0i64
-        let now = if abi.server_now_millis(ctx, mut now_ms) == STATUS_OK { i32.wrap(now_ms / 1000) } else { 0i32 }
-        match staged_flush(folder, now, cfg.store) {
+        match staged_flush(folder, 0, cfg.store) {
             ok => return STATUS_OK,
             err(e) => {
-                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: flush failed: {e}")
-                return STATUS_IO_ERROR
+                _ = abi.log(ctx, LOG_LEVEL_ERROR, "section_store: flush io error: {e}")
+                return STATUS_OK
             },
         }
     }

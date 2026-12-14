@@ -8,6 +8,7 @@ module tests.store_test
 
 import std.bytes.{put_i64_be, put_u16_be, put_u32_be}
 import std.fs.{metadata, read, remove_dir_all, temp_dir, write_parts}
+import src.instance.{DimensionStore, InstanceRead, RecordKind, StoreId}
 import src.nbt_scan.{boundaries, root_chunk_pos}
 import src.region.{ChunkWrite, SLOT_SIZE, open_existing}
 import src.store.{SectionStore, StoreConfig, staged_flush, staged_load, staged_save}
@@ -157,8 +158,134 @@ fn test_mode(use_binary: bool) {
     remove_dir_all(dir)!
 }
 
+fn make_aux_nbt(tag_name: str, count: i32) -> List<u8> {
+    var out = List<u8>()
+    out.push(10)
+    put_u16_be(mut out, 0)
+    put_key(mut out, 3, tag_name)
+    put_u32_be(mut out, u32.wrap(count))
+    out.push(0)
+    return out
+}
+
+fn bit_set(bits: List<u64>, x: i32, z: i32) -> bool {
+    let slot = usize.wrap((x & 31) + ((z & 31) << 5))
+    return (bits[slot >> 6] & (1u64 << (slot & 63))) != 0
+}
+
+fn test_dimension_store() {
+    let dir = temp_dir()!
+    let root = "{dir}/storage/section_store"
+    var ds = DimensionStore.new(root, true, false, 16)
+    if not ds.batches() { panic("expected batches() == true") }
+    if ds.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none {
+        panic("open failed")
+    }
+    if ds.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) == none {
+        panic("double open should fail")
+    }
+
+    // Absent reads across all 3 record kinds.
+    match ds.load(RecordKind.Chunk, 0, 0) { InstanceRead.Absent => {}, _ => panic("expected absent chunk") }
+    match ds.load(RecordKind.Entities, 0, 0) { InstanceRead.Absent => {}, _ => panic("expected absent entities") }
+    match ds.load(RecordKind.Poi, 0, 0) { InstanceRead.Absent => {}, _ => panic("expected absent poi") }
+
+    // Batch save: rejects empty payload and duplicate key per-record without failing valid siblings.
+    let c0 = make_chunk_nbt(0, 0, 1)
+    let c1 = make_chunk_nbt(-1, -1, 1)
+    let chunk_res = ds.save(RecordKind.Chunk, [
+        (0, 0, c0.copy()),
+        (1, 0, []),
+        (0, 0, make_chunk_nbt(0, 0, 2)),
+        (-1, -1, c1.copy()),
+    ])
+    if chunk_res.len() != 4 { panic("wrong result count") }
+    if chunk_res[0] != none { panic("valid chunk 0 rejected") }
+    if chunk_res[1] == none { panic("empty chunk save accepted") }
+    if chunk_res[2] == none { panic("duplicate key accepted") }
+    if chunk_res[3] != none { panic("valid chunk -1,-1 rejected") }
+
+    let ent0 = make_aux_nbt("Entities", 3)
+    let poi0 = make_aux_nbt("Sections", 2)
+    if ds.save(RecordKind.Entities, [(3, 5, ent0.copy())])[0] != none { panic("entity save failed") }
+    if ds.save(RecordKind.Poi, [(3, 5, poi0.copy())])[0] != none { panic("poi save failed") }
+
+    // Pre-flush presence & regions reflect staged writes.
+    let pre_bits = ds.presence(RecordKind.Chunk, -1, -1)
+    if not bit_set(pre_bits, -1, -1) or bit_set(pre_bits, -2, -1) { panic("pre-flush presence wrong") }
+    let pre_regs = ds.regions(RecordKind.Chunk)
+    if pre_regs.len() != 2 or pre_regs[0].0 != -1 or pre_regs[0].1 != -1 or pre_regs[1].0 != 0 or pre_regs[1].1 != 0 {
+        panic("pre-flush regions wrong")
+    }
+
+    // Flush and reopen from empty memory (simulates drain / hot-restart seal).
+    if ds.flush() != none { panic("flush failed") }
+    ds.close()
+    if ds.is_open() { panic("store still open after close") }
+
+    var ds2 = DimensionStore.new(root, true, false, 16)
+    if ds2.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none {
+        panic("reopen failed")
+    }
+    match ds2.load(RecordKind.Chunk, 0, 0) {
+        InstanceRead.Present(b) => if b != c0 { panic("reopen chunk 0 mismatch") },
+        _ => panic("reopen chunk 0 missing"),
+    }
+    match ds2.load(RecordKind.Chunk, -1, -1) {
+        InstanceRead.Present(b) => if b != c1 { panic("reopen chunk -1 mismatch") },
+        _ => panic("reopen chunk -1 missing"),
+    }
+    match ds2.load(RecordKind.Entities, 3, 5) {
+        InstanceRead.Present(b) => if b != ent0 { panic("reopen entity mismatch") },
+        _ => panic("reopen entity missing"),
+    }
+    match ds2.load(RecordKind.Poi, 3, 5) {
+        InstanceRead.Present(b) => if b != poi0 { panic("reopen poi mismatch") },
+        _ => panic("reopen poi missing"),
+    }
+
+    // Durable presence & regions after reopen.
+    let dur_bits = ds2.presence(RecordKind.Entities, 0, 0)
+    if not bit_set(dur_bits, 3, 5) or bit_set(dur_bits, 0, 0) { panic("durable entity presence wrong") }
+    let ent_regs = ds2.regions(RecordKind.Entities)
+    if ent_regs.len() != 1 or ent_regs[0].0 != 0 or ent_regs[0].1 != 0 { panic("entity regions wrong") }
+
+    // Delete rules: refused on Chunk and Poi, allowed on Entities (persists across flush + reopen).
+    if ds2.delete(RecordKind.Chunk, 0, 0) == none { panic("chunk delete must be refused") }
+    if ds2.delete(RecordKind.Poi, 3, 5) == none { panic("poi delete must be refused") }
+    if ds2.delete(RecordKind.Entities, 3, 5) != none { panic("entity delete failed") }
+    match ds2.load(RecordKind.Entities, 3, 5) { InstanceRead.Absent => {}, _ => panic("deleted entity still readable") }
+    if bit_set(ds2.presence(RecordKind.Entities, 0, 0), 3, 5) { panic("deleted entity still in presence") }
+    if not ds2.regions(RecordKind.Entities).is_empty() { panic("empty entity region still listed") }
+    if ds2.flush() != none { panic("post-delete flush failed") }
+    ds2.close()
+
+    // Reopen and verify entity deletion stuck while Chunk and Poi survived.
+    var ds3 = DimensionStore.new(root, true, false, 16)
+    if ds3.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none { panic("reopen 3 failed") }
+    match ds3.load(RecordKind.Entities, 3, 5) { InstanceRead.Absent => {}, _ => panic("deleted entity revived") }
+    match ds3.load(RecordKind.Chunk, 0, 0) { InstanceRead.Present(_) => {}, _ => panic("chunk lost after refused delete") }
+    match ds3.load(RecordKind.Poi, 3, 5) { InstanceRead.Present(_) => {}, _ => panic("poi lost after refused delete") }
+    ds3.close()
+
+    // Dual-slot corruption must report InstanceRead.Corrupt, never Absent.
+    let rpath = "{root}/region/r.0.0.cnr"
+    let rbytes = read(rpath)!
+    write_parts(rpath, [(32, [rbytes[32] ^ 1]), (u64(SLOT_SIZE + 32), [rbytes[SLOT_SIZE + 32] ^ 1])], true)!
+    var ds4 = DimensionStore.new(root, true, false, 16)
+    if ds4.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none { panic("reopen 4 failed") }
+    match ds4.load(RecordKind.Chunk, 0, 0) {
+        InstanceRead.Corrupt(_) => {},
+        _ => panic("corrupt region was treated as absent/present"),
+    }
+    ds4.close()
+
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     test_mode(false)
     test_mode(true)
-    println("ok (nbt + binary modes passed)")
+    test_dimension_store()
+    println("ok (nbt + binary + DimensionStore/StorageInstance tests passed)")
 }
