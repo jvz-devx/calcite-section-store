@@ -59,7 +59,7 @@ static int32_t mock_provider_claim(void* h, uint64_t ctx, uint32_t provider, con
     MockHost* m = (MockHost*)h;
     assert(provider == 1u); /* PROVIDER_CHUNK_STORAGE */
     assert(mode == CALCITE_V1_PROVIDER_MODE_REPLACE);
-    assert(len == 0); /* Claim "" once; worlds are pinned explicitly (STORAGE.md D2281) */
+    assert(len == strlen("section_store") && memcmp(target, "section_store", len) == 0); /* STORAGE.md D2281: non-empty provider target */
     m->next_claim++;
     m->claim_count++;
     *out = m->next_claim;
@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
         uint8_t zero[64];
         memset(zero, 0xA5, sizeof(zero));
         assert(fseek(f, 0, SEEK_SET) == 0 && fwrite(zero, 1, sizeof(zero), f) == sizeof(zero));
-        assert(fseek(f, 37120, SEEK_SET) == 0 && fwrite(zero, 1, sizeof(zero), f) == sizeof(zero));
+        assert(fseek(f, 45088, SEEK_SET) == 0 && fwrite(zero, 1, sizeof(zero), f) == sizeof(zero));
         fclose(f);
         free(state.output); state.output = NULL; state.output_len = 0;
         state.input = load_req;

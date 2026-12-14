@@ -1,21 +1,25 @@
-/// Single-file `.cnr` region container with two alternating 37,120-byte root
-/// slots, 64-bit XXH64 integrity, copy-on-write 256-byte data extents, and
-/// coalesced contiguous disk writes. Zero `unsafe`.
+/// Single-file `.cnr` v2 region container with two alternating 45,088-byte root
+/// slots, 64-bit XXH64 integrity, checksummed `FLAG_REFUSED` marker, per-slot
+/// monotonic revisions + durable tombstones, copy-on-write 256-byte extents,
+/// coalesced contiguous disk writes, and crash-atomic compaction. Zero `unsafe`.
 module src.region
 
-import std.bytes.{set_u32_le, set_u64_le, u32_le, u64_le}
+import std.bytes.{set_u16_le, set_u32_le, set_u64_le, u16_le, u32_le, u64_le}
 import std.fs.{File, FsError, Kind, create_new, kind, open, remove_file, rename_synced}
 import std.pool.{Pool}
 import std.random.{Random}
 import std.zstd.{xxh64}
-import src.codec.{Base, Records, pack_pos, prepare_raw, save_cached}
+import src.codec.{Base, Records, load as decode_chunk, pack_pos, prepare_raw, save_cached}
 
-const MAGIC: u32 = 0x31524e43
-const FORMAT_VERSION: u32 = 1
+const MAGIC: u32 = 0x32524e43
+const FORMAT_VERSION: u16 = 2
+pub const FLAG_REFUSED: u16 = 1
+pub const SLOT_TOMBSTONE: u32 = 1
+
 const UNIT: usize = 256
-const ENTRY_SIZE: usize = 36
-pub const SLOT_SIZE: usize = 37120
-pub const HEADER_SIZE: usize = 74240
+const ENTRY_SIZE: usize = 44
+pub const SLOT_SIZE: usize = 45088
+pub const HEADER_SIZE: usize = 90176
 const MAX_RECORD: usize = 18 * 1024 * 1024
 
 pub fn region_coords(cx: i32, cz: i32) -> (i32, i32) {
@@ -88,7 +92,8 @@ fn seal(table: mut List<u8>) {
 fn empty_table(rx: i32, rz: i32) -> List<u8> {
     var empty: List<u8> = [0; SLOT_SIZE]
     set_u32_le(mut empty, 0, MAGIC)
-    set_u32_le(mut empty, 4, FORMAT_VERSION)
+    set_u16_le(mut empty, 4, FORMAT_VERSION)
+    set_u16_le(mut empty, 6, 0)
     set_u64_le(mut empty, 8, u64.wrap(pack_pos(rx, rz)))
     set_u64_le(mut empty, 16, 0)
     seal(mut empty)
@@ -103,10 +108,27 @@ fn is_regular(file: String) -> bool ! FsError {
     }
 }
 
-fn temp_pending(target: String) -> String {
+fn temp_sibling(target: String, tag: str) -> String {
     var rng = Random.system()
     let id = rng.next_u64()
-    return "{target}.pending-{id}.tmp"
+    return "{target}.{tag}-{id}.tmp"
+}
+
+fn slot_is_nonzero(header: List<u8>, off: usize) -> bool {
+    let end = off + SLOT_SIZE
+    if header.len() < end { return true }
+    for i in off..end {
+        if header[i] != 0 { return true }
+    }
+    return false
+}
+
+struct VerifiedSlot {
+    slot: usize
+    table: List<u8>
+    generation: u64
+    refused: bool
+    used: List<u64>
 }
 
 fn ranges(table: List<u8>, size: u64) -> List<u64> ! FsError {
@@ -114,6 +136,9 @@ fn ranges(table: List<u8>, size: u64) -> List<u64> ! FsError {
     for i in 0..1024usize {
         let base_at = slot_off(i)
         let base_start = u32_le(table, base_at)
+        let sflags = u32_le(table, base_at + 40)
+        if (sflags & (0xFFFFFFFFu32 ^ SLOT_TOMBSTONE)) != 0 { fail FsError.BadPath }
+        if (sflags & SLOT_TOMBSTONE) != 0 and base_start != 0 { fail FsError.BadPath }
         for j in 0..2usize {
             let at = base_at + j * 16
             let start = usize(u32_le(table, at))
@@ -137,9 +162,12 @@ fn ranges(table: List<u8>, size: u64) -> List<u64> ! FsError {
     return used
 }
 
-fn verify_slot(header: List<u8>, off: usize, rx: i32, rz: i32, file_size: u64) -> (List<u8>, u64, List<u64>)? {
+fn verify_slot(header: List<u8>, slot: usize, rx: i32, rz: i32, file_size: u64) -> VerifiedSlot? {
+    let off = slot * SLOT_SIZE
     if header.len() < off + SLOT_SIZE { return none }
-    if u32_le(header, off) != MAGIC or u32_le(header, off + 4) != FORMAT_VERSION { return none }
+    if u32_le(header, off) != MAGIC or u16_le(header, off + 4) != FORMAT_VERSION { return none }
+    let rflags = u16_le(header, off + 6)
+    if (rflags & (0xFFFFu16 ^ FLAG_REFUSED)) != 0 { return none }
     if u64_le(header, off + 8) != u64.wrap(pack_pos(rx, rz)) { return none }
     let generation = u64_le(header, off + 16)
     if generation == 0 { return none }
@@ -148,11 +176,46 @@ fn verify_slot(header: List<u8>, off: usize, rx: i32, rz: i32, file_size: u64) -
     set_u64_le(mut candidate, 24, 0)
     if xxh64(candidate) != expected { return none }
     set_u64_le(mut candidate, 24, expected)
+    let refused = (rflags & FLAG_REFUSED) != 0
+    if refused {
+        return some(VerifiedSlot { slot: slot, table: candidate, generation: generation, refused: true, used: [] })
+    }
     let used = match ranges(candidate, file_size) {
         ok(u) => u,
         err(_) => return none,
     }
-    return some((candidate, generation, used))
+    return some(VerifiedSlot { slot: slot, table: candidate, generation: generation, refused: false, used: used })
+}
+
+fn verify_table_payloads(f: File, table: List<u8>) -> bool {
+    for i in 0..1024usize {
+        let base_at = slot_off(i)
+        for j in 0..2usize {
+            let at = base_at + j * 16
+            let start = u32_le(table, at)
+            if start == 0 { continue }
+            let n = usize(u32_le(table, at + 4))
+            let expected = u64_le(table, at + 8)
+            match f.read_part(data_offset(start), n) {
+                ok(bytes) => {
+                    if bytes.len() != n or xxh64(bytes) != expected { return false }
+                },
+                err(_) => return false,
+            }
+        }
+    }
+    return true
+}
+
+fn persist_refused_slot(f: File, target_slot: usize, rx: i32, rz: i32, gen: u64, sync: bool) {
+    var table = empty_table(rx, rz)
+    set_u16_le(mut table, 6, FLAG_REFUSED)
+    set_u64_le(mut table, 16, if gen == 0 { 1u64 } else { gen })
+    seal(mut table)
+    match f.write_parts([(u64(target_slot * SLOT_SIZE), table)], sync) {
+        ok => {},
+        err(_) => {},
+    }
 }
 
 pub struct BaseCache {
@@ -183,6 +246,8 @@ pub struct ChunkWrite {
     pub x: i32
     pub z: i32
     pub nbt: List<u8>?
+    pub revision: u64 = 0
+    pub tombstone: bool = false
 }
 
 struct Pending {
@@ -257,11 +322,30 @@ pub struct RegionFile {
     handle: File? = none
     active_slot: usize = 0
     pub generation: u64 = 0
-    file_size: u64 = 0
+    pub file_size: u64 = 0
     used: List<u64> = []
 }
 
+/// Opens an existing `.cnr` file without commit-floor checks (standalone tools/tests).
 pub fn open_existing(folder: String, rx: i32, rz: i32) -> RegionFile? ! FsError {
+    return try open_existing_checked(folder, rx, rz, u64.MAX, false, false, true)
+}
+
+/// Opens an existing `.cnr` file with Horizon-grade recovery semantics:
+/// - Equal-generation tie-break prefers `FLAG_REFUSED`.
+/// - A refused newer root stays refused forever regardless of `committed_flush`.
+/// - Under `was_clean && commit_each_flush`, any corrupt non-zero slot is bit-rot -> refuses & persists `FLAG_REFUSED`.
+/// - Under an unclean stop, an uncommitted root (`gen > committed_flush`) with a torn payload rolls back
+///   to a valid fallback root, or refuses & persists `FLAG_REFUSED` if the fallback root is damaged/absent.
+pub fn open_existing_checked(
+    folder: String,
+    rx: i32,
+    rz: i32,
+    committed_flush: u64,
+    was_clean: bool,
+    commit_each_flush: bool,
+    sync: bool
+) -> RegionFile? ! FsError {
     let path = "{folder}/{region_file_name(rx, rz)}"
     if not (try is_regular(path)) { return none }
     let f = try open(path)
@@ -287,45 +371,111 @@ pub fn open_existing(folder: String, rx: i32, rz: i32) -> RegionFile? ! FsError 
         match f.close() { ok => {}, err(_) => {} }
         fail FsError.BadPath
     }
+    let nz0 = slot_is_nonzero(header, 0)
+    let nz1 = slot_is_nonzero(header, SLOT_SIZE)
     let s0 = verify_slot(header, 0, rx, rz, file_size)
-    let s1 = verify_slot(header, SLOT_SIZE, rx, rz, file_size)
-    var chosen_slot = 0usize
-    var chosen_table = List<u8>()
-    var chosen_gen = 0u64
-    var chosen_used = List<u64>()
+    let s1 = verify_slot(header, 1, rx, rz, file_size)
+
+    // Order valid slots into high (newer, tie-breaking refused first) and low (fallback).
+    var high: VerifiedSlot? = none
+    var low: VerifiedSlot? = none
+    var other_damaged = false
     if let a = s0 {
-        chosen_slot = 0
-        chosen_table = a.0
-        chosen_gen = a.1
-        chosen_used = a.2
-    }
-    if let b = s1 {
-        if chosen_gen == 0 or b.1 > chosen_gen {
-            chosen_slot = 1
-            chosen_table = b.0
-            chosen_gen = b.1
-            chosen_used = b.2
+        if let b = s1 {
+            let b_wins = b.generation > a.generation or (b.generation == a.generation and b.refused and not a.refused)
+            if b_wins {
+                high = some(b)
+                low = some(a)
+            } else {
+                high = some(a)
+                low = some(b)
+            }
+        } else {
+            high = some(a)
+            other_damaged = nz1
         }
-    }
-    if chosen_gen == 0 {
+    } else if let b = s1 {
+        high = some(b)
+        other_damaged = nz0
+    } else {
         match f.close() { ok => {}, err(_) => {} }
         fail FsError.BadPath
     }
+
+    let h = high!
+    if h.refused {
+        match f.close() { ok => {}, err(_) => {} }
+        fail FsError.BadPath
+    }
+
+    // After a clean shutdown under commit_each_flush, a corrupt non-empty slot is bit-rot, not a torn write.
+    if was_clean and commit_each_flush and other_damaged {
+        let target = 1usize - h.slot
+        persist_refused_slot(f, target, rx, rz, h.generation, sync)
+        match f.close() { ok => {}, err(_) => {} }
+        fail FsError.BadPath
+    }
+
+    // Uncommitted newest flush after an unclean stop: verify its payloads before trusting it.
+    if commit_each_flush and h.generation > committed_flush {
+        if verify_table_payloads(f, h.table) {
+            return some(RegionFile {
+                path: path,
+                rx: rx,
+                rz: rz,
+                table: h.table,
+                handle: some(f),
+                active_slot: h.slot,
+                generation: h.generation,
+                file_size: file_size,
+                used: h.used,
+            })
+        }
+        // Payload torn in uncommitted flush: only fall back if an intact committed root exists.
+        if let p = low {
+            if not p.refused and p.generation <= committed_flush and verify_table_payloads(f, p.table) {
+                return some(RegionFile {
+                    path: path,
+                    rx: rx,
+                    rz: rz,
+                    table: p.table,
+                    handle: some(f),
+                    active_slot: p.slot,
+                    generation: p.generation,
+                    file_size: file_size,
+                    used: p.used,
+                })
+            }
+        }
+        // Fallback index was damaged, missing, or unreadable: persist FLAG_REFUSED so later commits never mask it.
+        persist_refused_slot(f, h.slot, rx, rz, h.generation, sync)
+        match f.close() { ok => {}, err(_) => {} }
+        fail FsError.BadPath
+    }
+
     return some(RegionFile {
         path: path,
         rx: rx,
         rz: rz,
-        table: chosen_table,
+        table: h.table,
         handle: some(f),
-        active_slot: chosen_slot,
-        generation: chosen_gen,
+        active_slot: h.slot,
+        generation: h.generation,
         file_size: file_size,
-        used: chosen_used,
+        used: h.used,
     })
 }
 
-pub fn open_or_new(folder: String, rx: i32, rz: i32) -> RegionFile ! FsError {
-    if let existing = try open_existing(folder, rx, rz) {
+pub fn open_or_new_checked(
+    folder: String,
+    rx: i32,
+    rz: i32,
+    committed_flush: u64,
+    was_clean: bool,
+    commit_each_flush: bool,
+    sync: bool
+) -> RegionFile ! FsError {
+    if let existing = try open_existing_checked(folder, rx, rz, committed_flush, was_clean, commit_each_flush, sync) {
         return existing
     }
     let path = "{folder}/{region_file_name(rx, rz)}"
@@ -342,6 +492,10 @@ pub fn open_or_new(folder: String, rx: i32, rz: i32) -> RegionFile ! FsError {
     }
 }
 
+pub fn open_or_new(folder: String, rx: i32, rz: i32) -> RegionFile ! FsError {
+    return try open_or_new_checked(folder, rx, rz, u64.MAX, false, false, true)
+}
+
 impl RegionFile {
     pub fn close(own self) ! FsError {
         var s = self
@@ -356,11 +510,22 @@ impl RegionFile {
         }
     }
 
+    /// Marks this region permanently refused on disk (under the root checksum)
+    /// so later commits of sibling regions can never mask a detected corruption.
+    pub fn mark_refused(self, sync: bool) {
+        if let f = self.handle {
+            let next_slot = 1usize - self.active_slot
+            let gen = if self.generation == 0 { 1u64 } else { self.generation }
+            persist_refused_slot(f, next_slot, self.rx, self.rz, gen, sync)
+        }
+    }
+
     pub fn has(self, i: usize) -> bool { return u32_le(self.table, slot_off(i)) != 0 }
-    pub fn timestamp(self, i: usize) -> i32 { return i32.wrap(u32_le(self.table, slot_off(i) + 32)) }
+    pub fn revision(self, i: usize) -> u64 { return u64_le(self.table, slot_off(i) + 32) }
+    pub fn is_tombstone(self, i: usize) -> bool { return (u32_le(self.table, slot_off(i) + 40) & SLOT_TOMBSTONE) != 0 }
 
     /// 16 × `u64` presence bitmap matching Calcite's `StorageInstance.presence`
-    /// (`bit = local_x + local_z * 32`).
+    /// (`bit = local_x + local_z * 32`). Tombstones are not present.
     pub fn presence_bits(self) -> List<u64> {
         var bits: List<u64> = [0u64; 16]
         for i in 0..1024usize {
@@ -376,6 +541,26 @@ impl RegionFile {
             if u32_le(self.table, slot_off(i)) != 0 { return true }
         }
         return false
+    }
+
+    /// Counts slots that currently carry a delta patch plus estimated reclaimable dead bytes.
+    pub fn maintenance_need(self) -> (usize, u64) {
+        var patched = 0usize
+        var live_bytes = u64(HEADER_SIZE)
+        for i in 0..1024usize {
+            let at = slot_off(i)
+            let bs = u32_le(self.table, at)
+            if bs != 0 {
+                live_bytes += u64(units(usize(u32_le(self.table, at + 4))) * UNIT)
+            }
+            let ps = u32_le(self.table, at + 16)
+            if ps != 0 {
+                patched += 1
+                live_bytes += u64(units(usize(u32_le(self.table, at + 20))) * UNIT)
+            }
+        }
+        let dead = if self.file_size > live_bytes { self.file_size - live_bytes } else { 0u64 }
+        return (patched, dead)
     }
 
     pub fn read_records(self, i: usize) -> Records? ! FsError {
@@ -411,10 +596,11 @@ impl RegionFile {
         return base
     }
 
-    fn publish_table(mut self, next_table: own List<u8>, writes: List<(u64, List<u8>)>, sync: bool, stop_before_publish: bool) ! FsError {
+    fn publish_table(mut self, next_table: own List<u8>, writes: List<(u64, List<u8>)>, flush_gen: u64, sync: bool, stop_before_publish: bool) ! FsError {
         if self.generation == u64.MAX { fail FsError.BadPath }
-        let next_gen = self.generation + 1
+        let next_gen = if flush_gen > self.generation { flush_gen } else { self.generation + 1 }
         var sealed = next_table
+        set_u16_le(mut sealed, 6, 0)
         set_u64_le(mut sealed, 16, next_gen)
         seal(mut sealed)
         var max_end = self.file_size
@@ -424,7 +610,7 @@ impl RegionFile {
             if end > max_end { max_end = end }
         }
         if self.handle == none {
-            let pending = temp_pending(self.path)
+            let pending = temp_sibling(self.path, "pending")
             let h = try create_new(pending, 0o600)
             var header: List<u8> = [0; HEADER_SIZE]
             for i in 0..SLOT_SIZE { header[i] = sealed[i] }
@@ -484,7 +670,7 @@ impl RegionFile {
         mut self,
         chunks: List<ChunkWrite>,
         which: List<usize>,
-        now: i32,
+        flush_gen: u64,
         pool: Pool?,
         cache: mut BaseCache,
         use_binary: bool,
@@ -519,7 +705,12 @@ impl RegionFile {
                     }
                 }
             } else {
-                for j in 0..ENTRY_SIZE { table[slot_off(i) + j] = 0 }
+                let at = slot_off(i)
+                let prev_rev = u64_le(table, at + 32)
+                for j in 0..32usize { table[at + j] = 0 }
+                let rev = if chunks[k].revision > 0 { chunks[k].revision } else { prev_rev }
+                set_u64_le(mut table, at + 32, rev)
+                set_u32_le(mut table, at + 40, if chunks[k].tombstone or rev > 0 { SLOT_TOMBSTONE } else { 0u32 })
             }
         }
         if let p = pool {
@@ -546,10 +737,116 @@ impl RegionFile {
                 let ph = record.patch_hash
                 try alloc.place(mut table, at + 16, record.patch, ph)
             }
-            set_u32_le(mut table, at + 32, u32.wrap(now))
+            let prev_rev = u64_le(table, at + 32)
+            let rev = if chunks[job.k].revision > 0 { chunks[job.k].revision } else { prev_rev }
+            set_u64_le(mut table, at + 32, rev)
+            set_u32_le(mut table, at + 40, 0u32)
             if let base = job.cached.take() { cache.put(pack_pos(job.x, job.z), base) }
         }
         let coalesced = alloc.finish()
-        try self.publish_table(table, coalesced, sync, stop_before_publish)
+        try self.publish_table(table, coalesced, flush_gen, sync, stop_before_publish)
+    }
+
+    /// Crash-atomically compacts this region into a fresh tight `.cnr` file:
+    /// - Folds delta patches back into clean bases (reclaiming patch + hole space).
+    /// - Shrinks the file on disk (tail truncation) via synced temp-file rename.
+    /// - Preserves every slot's `revision` and `SLOT_TOMBSTONE` metadata intact.
+    pub fn compact(mut self, flush_gen: u64, cache: mut BaseCache, use_binary: bool, sync: bool) -> (usize, u64) ! FsError {
+        if self.handle == none { return (0, 0) }
+        let old_size = self.file_size
+        var next_table = empty_table(self.rx, self.rz)
+        var alloc = Alloc { used: [] }
+        var compacted = 0usize
+
+        for i in 0..1024usize {
+            let at = slot_off(i)
+            let rev = u64_le(self.table, at + 32)
+            let sflags = u32_le(self.table, at + 40)
+            let base_start = u32_le(self.table, at)
+            if base_start == 0 {
+                // Preserve tombstone revision & flag across compaction!
+                if rev != 0 or sflags != 0 {
+                    set_u64_le(mut next_table, at + 32, rev)
+                    set_u32_le(mut next_table, at + 40, sflags)
+                }
+                continue
+            }
+            let cx = (self.rx << 5) + i32.wrap(i & 31)
+            let cz = (self.rz << 5) + i32.wrap(i >> 5)
+            let patch_start = u32_le(self.table, at + 16)
+            if patch_start == 0 {
+                // Copy verified base record directly without recompressing.
+                let base_bytes = try self.read_base_only(i)
+                let bh = u64_le(self.table, at + 8)
+                try alloc.place(mut next_table, at, base_bytes, bh)
+            } else {
+                // Fold base + delta patch into a clean fresh base.
+                let rec = try self.read_records(i) else fail FsError.BadPath
+                let raw = decode_chunk(cx, cz, rec) else fail FsError.BadPath
+                let parts = prepare_raw(raw, use_binary) else fail FsError.BadPath
+                var empty_cached: Base? = none
+                let fresh = save_cached(cx, cz, parts, [], 0, 0, mut empty_cached) else fail FsError.BadPath
+                let bh = fresh.base_hash
+                try alloc.place(mut next_table, at, fresh.base, bh)
+                if let b = empty_cached.take() { cache.put(pack_pos(cx, cz), b) }
+            }
+            set_u64_le(mut next_table, at + 32, rev)
+            set_u32_le(mut next_table, at + 40, 0u32)
+            compacted += 1
+        }
+
+        let writes = alloc.finish()
+        let next_gen = if flush_gen > self.generation { flush_gen } else { self.generation + 1 }
+        set_u16_le(mut next_table, 6, 0)
+        set_u64_le(mut next_table, 16, next_gen)
+        seal(mut next_table)
+
+        var new_size = u64(HEADER_SIZE)
+        for (off, data) in writes {
+            let end = off + u64(data.len())
+            if end > new_size { new_size = end }
+        }
+
+        let tmp = temp_sibling(self.path, "compact")
+        let h = try create_new(tmp, 0o600)
+        var header: List<u8> = [0; HEADER_SIZE]
+        for i in 0..SLOT_SIZE { header[i] = next_table[i] }
+        var all_writes = List<(u64, List<u8>)>()
+        all_writes.reserve(1 + writes.len())
+        all_writes.push((0, header))
+        for (off, data) in writes { all_writes.push((off, data.copy())) }
+        var io_err: FsError? = none
+        match h.write_parts(all_writes, sync) {
+            ok => {},
+            err(e) => io_err = some(e),
+        }
+        match h.close() {
+            ok => {},
+            err(e) => if io_err == none { io_err = some(e) },
+        }
+        if let e = io_err {
+            match remove_file(tmp) { ok => {}, err(_) => {} }
+            fail e
+        }
+        match rename_synced(tmp, self.path) {
+            ok => {},
+            err(e) => {
+                match remove_file(tmp) { ok => {}, err(_) => {} }
+                fail e
+            },
+        }
+        if let old_h = self.handle.take() {
+            match old_h.close() { ok => {}, err(_) => {} }
+        }
+        let reopened = try open(self.path)
+        let new_used = try ranges(next_table, new_size)
+        self.handle = some(reopened)
+        self.active_slot = 0
+        self.generation = next_gen
+        self.file_size = new_size
+        self.table = next_table
+        self.used = new_used
+        let reclaimed = if old_size > new_size { old_size - new_size } else { 0u64 }
+        return (compacted, reclaimed)
     }
 }

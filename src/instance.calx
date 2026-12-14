@@ -3,13 +3,14 @@
 ///
 /// Manages all three record kinds (`Chunk`, `Entities`, `Poi`) inside one
 /// store root without spawning worker threads (`workers = 1`) or calling
-/// wall-clock host functions (`now = 0`), ready to sit directly behind
-/// `StoreService` once plugin storage wiring lands. Zero `unsafe`.
+/// wall-clock host functions (`now = 0`), with Horizon-grade `commit.sec`
+/// durability, per-key `(base_rev, new_rev)` atomic check-and-set + durable
+/// tombstones, and budgeted compaction maintenance. Zero `unsafe`.
 module src.instance
 
 import src.codec.{pack_pos}
 import src.nbt_scan.{boundaries}
-import src.store.{SectionStore, StoreConfig}
+import src.store.{MaintainStats, SectionStore, StoreConfig}
 
 /// A kind of record, matching `storage.store.RecordKind` in Calcite.
 pub enum RecordKind {
@@ -45,13 +46,19 @@ pub enum InstanceRead {
     Corrupt(String)
 }
 
-/// Structured op-result error class per `docs/plugins/STORAGE.md` (D2281).
+/// Revision-aware op result per `docs/plugins/STORAGE.md` (D2281).
 /// Never returned as a negative ABI status (which triggers host auto-disable).
-pub enum OpErrorKind {
-    Corrupt
-    Transient
-    Permanent
-    Conflict
+pub enum OpResult {
+    /// Save or delete accepted at `rev`.
+    Accepted(u64)
+    /// Redelivery of an already stored revision `rev` (no-op).
+    Idempotent(u64)
+    /// Stale `base_rev`; current stored revision is `current`.
+    Conflict(u64)
+    /// Storage corruption detected; record stayed untouched.
+    Corrupt(String)
+    /// Permanent refusal (e.g. empty save, invalid NBT, delete of Chunk/Poi).
+    Permanent(String)
 }
 
 fn empty_store(folder: String, use_binary: bool, sync: bool, base_cache_mb: usize) -> SectionStore {
@@ -60,6 +67,7 @@ fn empty_store(folder: String, use_binary: bool, sync: bool, base_cache_mb: usiz
         workers: 1,
         sync: sync,
         base_cache_mb: base_cache_mb,
+        commit_each_flush: true,
     })
 }
 
@@ -97,7 +105,7 @@ impl DimensionStore {
     }
 
     /// Opens the store for `id`. Starts with empty caches/indexes and rebuilds
-    /// lazily from `.cnr` files on disk.
+    /// lazily from `.cnr` + `commit.sec` files on disk.
     pub fn open(mut self, id: own StoreId) -> String? {
         if self.opened {
             return some(String("store is already open"))
@@ -132,11 +140,6 @@ impl DimensionStore {
 
     /// Saves a batch of `(x, z, nbt)` records for `kind`, returning one
     /// `String?` result per entry (`none` = ok, `some(reason)` = refused).
-    ///
-    /// Enforces Calcite `StorageInstance` rules:
-    /// - Empty bytes are refused (never treated as a delete).
-    /// - Invalid NBT is refused without failing sibling records.
-    /// - Repeated keys in the same batch are refused as conflicts.
     pub fn save(mut self, kind: RecordKind, records: List<(i32, i32, List<u8>)>) -> List<String?> {
         var results = List<String?>()
         results.reserve(records.len())
@@ -172,6 +175,28 @@ impl DimensionStore {
         return results
     }
 
+    /// Revision-checked save (`STORAGE.md` P0): verifies `base_rev` matches
+    /// the stored revision (0 = absent), treats `new_rev <= current` as
+    /// idempotent redelivery if `new_rev == current`, and returns `Conflict` on
+    /// stale bases.
+    pub fn save_checked(mut self, kind: RecordKind, x: i32, z: i32, base_rev: u64, new_rev: u64, nbt: List<u8>) -> OpResult {
+        if not self.opened { return OpResult.Permanent(String("store is closed")) }
+        if new_rev == 0 or new_rev <= base_rev {
+            return OpResult.Permanent(String("new_rev must be greater than base_rev and non-zero"))
+        }
+        if nbt.is_empty() {
+            return OpResult.Permanent(String("empty save payload refused; use delete for entities"))
+        }
+        if boundaries(nbt) == none {
+            return OpResult.Permanent("invalid NBT compound for ({x}, {z})")
+        }
+        return match kind {
+            RecordKind.Chunk => save_checked_on(mut self.chunks, x, z, base_rev, new_rev, nbt),
+            RecordKind.Entities => save_checked_on(mut self.entities, x, z, base_rev, new_rev, nbt),
+            RecordKind.Poi => save_checked_on(mut self.poi, x, z, base_rev, new_rev, nbt),
+        }
+    }
+
     /// Deletes one record of `kind` at `(x, z)`.
     /// Per Calcite `StorageInstance` rules, only `RecordKind.Entities` may be deleted.
     pub fn delete(mut self, kind: RecordKind, x: i32, z: i32) -> String? {
@@ -185,6 +210,21 @@ impl DimensionStore {
             },
             RecordKind.Chunk => some(String("delete is refused for chunk records")),
             RecordKind.Poi => some(String("delete is refused for POI records")),
+        }
+    }
+
+    /// Revision-checked delete (`STORAGE.md` P0): stores a durable tombstone
+    /// carrying `new_rev` that survives compaction so stale-base saves still
+    /// detect conflicts.
+    pub fn delete_checked(mut self, kind: RecordKind, x: i32, z: i32, base_rev: u64, new_rev: u64) -> OpResult {
+        if not self.opened { return OpResult.Permanent(String("store is closed")) }
+        if new_rev == 0 or new_rev <= base_rev {
+            return OpResult.Permanent(String("new_rev must be greater than base_rev and non-zero"))
+        }
+        return match kind {
+            RecordKind.Entities => delete_checked_on(mut self.entities, x, z, base_rev, new_rev),
+            RecordKind.Chunk => OpResult.Permanent(String("delete is refused for chunk records")),
+            RecordKind.Poi => OpResult.Permanent(String("delete is refused for POI records")),
         }
     }
 
@@ -213,6 +253,38 @@ impl DimensionStore {
         }
     }
 
+    /// Runs budgeted off-flush compaction & tail truncation across all three kinds,
+    /// preserving every slot revision and tombstone.
+    pub fn maintain(mut self, budget_bytes: usize) -> MaintainStats {
+        if not self.opened { return MaintainStats {} }
+        var total = MaintainStats {}
+        match self.chunks.maintain(budget_bytes) {
+            ok(s) => {
+                total.regions_compacted += s.regions_compacted
+                total.chunks_compacted += s.chunks_compacted
+                total.bytes_reclaimed += s.bytes_reclaimed
+            },
+            err(_) => {},
+        }
+        match self.entities.maintain(budget_bytes) {
+            ok(s) => {
+                total.regions_compacted += s.regions_compacted
+                total.chunks_compacted += s.chunks_compacted
+                total.bytes_reclaimed += s.bytes_reclaimed
+            },
+            err(_) => {},
+        }
+        match self.poi.maintain(budget_bytes) {
+            ok(s) => {
+                total.regions_compacted += s.regions_compacted
+                total.chunks_compacted += s.chunks_compacted
+                total.bytes_reclaimed += s.bytes_reclaimed
+            },
+            err(_) => {},
+        }
+        return total
+    }
+
     /// Makes all staged writes and tombstones across all three kinds durable.
     pub fn flush(mut self) -> String? {
         if not self.opened {
@@ -234,7 +306,8 @@ impl DimensionStore {
         return first_err
     }
 
-    /// Flushes and closes every open `.cnr` handle, clearing all in-memory state.
+    /// Flushes and closes every open `.cnr` and `commit.sec` handle, clearing
+    /// all in-memory state.
     pub fn close(mut self) {
         if not self.opened { return }
         _ = self.flush()
@@ -252,4 +325,34 @@ fn load_from(store: mut SectionStore, x: i32, z: i32) -> InstanceRead {
         ok(none) => InstanceRead.Absent,
         err(e) => InstanceRead.Corrupt("read ({x}, {z}) failed: {e}"),
     }
+}
+
+fn save_checked_on(store: mut SectionStore, x: i32, z: i32, base_rev: u64, new_rev: u64, nbt: List<u8>) -> OpResult {
+    let (cur, tomb) = match store.slot_revision(x, z) {
+        ok(r) => r,
+        err(e) => return OpResult.Corrupt("revision lookup ({x}, {z}) failed: {e}"),
+    }
+    if cur == new_rev and not tomb {
+        return OpResult.Idempotent(cur)
+    }
+    if cur != base_rev {
+        return OpResult.Conflict(cur)
+    }
+    store.stage_save_rev(x, z, new_rev, nbt.copy())
+    return OpResult.Accepted(new_rev)
+}
+
+fn delete_checked_on(store: mut SectionStore, x: i32, z: i32, base_rev: u64, new_rev: u64) -> OpResult {
+    let (cur, tomb) = match store.slot_revision(x, z) {
+        ok(r) => r,
+        err(e) => return OpResult.Corrupt("revision lookup ({x}, {z}) failed: {e}"),
+    }
+    if cur == new_rev and tomb {
+        return OpResult.Idempotent(cur)
+    }
+    if cur != base_rev {
+        return OpResult.Conflict(cur)
+    }
+    store.stage_delete_rev(x, z, new_rev)
+    return OpResult.Accepted(new_rev)
 }

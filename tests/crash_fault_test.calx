@@ -1,0 +1,524 @@
+/// Adversarial crash, fault-injection, revision CAS, tombstone survival, and
+/// compaction test suite for calcite-section-store.
+module tests.crash_fault_test
+
+import std.bytes.{put_i64_be, put_u16_be, put_u32_be}
+import std.fs.{make_dir_all, metadata, read, remove_dir_all, temp_dir, write, write_parts}
+import src.instance.{DimensionStore, InstanceRead, OpResult, RecordKind, StoreId}
+import src.region.{HEADER_SIZE, SLOT_SIZE, open_existing}
+import src.store.{SectionStore, StoreConfig}
+
+fn put_key(out: mut List<u8>, k: u8, name: str) {
+    out.push(k)
+    put_u16_be(mut out, u16.wrap(name.len()))
+    for i in 0..name.len() { out.push(name.byte_at(i)) }
+}
+
+fn put_str(out: mut List<u8>, s: str) {
+    put_u16_be(mut out, u16.wrap(s.len()))
+    for i in 0..s.len() { out.push(s.byte_at(i)) }
+}
+
+fn make_chunk(x: i32, z: i32, tick: i64) -> List<u8> {
+    var out = List<u8>()
+    out.push(10)
+    put_u16_be(mut out, 0)
+    put_key(mut out, 3, "xPos")
+    put_u32_be(mut out, u32.wrap(x))
+    put_key(mut out, 3, "zPos")
+    put_u32_be(mut out, u32.wrap(z))
+    put_key(mut out, 4, "LastUpdate")
+    put_i64_be(mut out, tick)
+    put_key(mut out, 9, "sections")
+    out.push(10)
+    put_u32_be(mut out, 6)
+    for y in 0..6 {
+        put_key(mut out, 1, "Y")
+        out.push(u8.wrap(y))
+        put_key(mut out, 10, "biomes")
+        put_key(mut out, 9, "palette")
+        out.push(8)
+        put_u32_be(mut out, 1)
+        put_str(mut out, "minecraft:plains")
+        out.push(0)
+        put_key(mut out, 10, "block_states")
+        put_key(mut out, 9, "palette")
+        out.push(8)
+        put_u32_be(mut out, 2)
+        put_str(mut out, "minecraft:air")
+        put_str(mut out, "minecraft:stone")
+        put_key(mut out, 12, "data")
+        put_u32_be(mut out, 64)
+        for i in 0..64 {
+            let v = if y == 2 and i == 0 { tick * 17 + i64(x * 7 + z) } else { i64(i * 193 + y) }
+            put_i64_be(mut out, v)
+        }
+        out.push(0)
+        out.push(0)
+    }
+    out.push(0)
+    return out
+}
+
+fn make_entity_nbt(count: i32) -> List<u8> {
+    var out = List<u8>()
+    out.push(10)
+    put_u16_be(mut out, 0)
+    put_key(mut out, 3, "EntityCount")
+    put_u32_be(mut out, u32.wrap(count))
+    out.push(0)
+    return out
+}
+
+fn next_rand(state: u64) -> u64 {
+    var x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    return x
+}
+
+/// Applies a random subset of 512-byte sector writes from `after` onto `before`
+/// (including partial file growth and torn 512-byte sectors inside the header).
+fn tear_512(before: List<u8>, after: List<u8>, seed: u64) -> List<u8> {
+    var rng = seed
+    rng = next_rand(rng)
+    let target_len = if after.len() > before.len() {
+        let extra = after.len() - before.len()
+        before.len() + usize.wrap(rng % u64(extra + 1))
+    } else {
+        after.len()
+    }
+    var img: List<u8> = [0u8; target_len]
+    let copy_before = if before.len() < target_len { before.len() } else { target_len }
+    for i in 0..copy_before {
+        img[i] = before[i]
+    }
+    let sectors = (target_len + 511) / 512
+    for s in 0..sectors {
+        let off = s * 512
+        let end = if off + 512 < target_len { off + 512 } else { target_len }
+        var differs = false
+        for i in off..end {
+            let b = if i < before.len() { before[i] } else { 0u8 }
+            let a = if i < after.len() { after[i] } else { 0u8 }
+            if a != b {
+                differs = true
+                break
+            }
+        }
+        if not differs { continue }
+        rng = next_rand(rng)
+        let mode = rng % 4
+        if mode == 0 {
+            // Sector stayed at `before` (dropped write).
+        } else if mode == 1 or mode == 2 {
+            // Whole 512B sector landed from `after`.
+            for i in off..end {
+                img[i] = if i < after.len() { after[i] } else { 0u8 }
+            }
+        } else {
+            // Torn half-sector write: first `cut` bytes from `after`, rest from `before`.
+            rng = next_rand(rng)
+            let cut = off + usize.wrap(rng % u64(end - off))
+            for i in off..cut {
+                img[i] = if i < after.len() { after[i] } else { 0u8 }
+            }
+        }
+    }
+    return img
+}
+
+/// 1. 512-byte torn-sector power-cut campaign across 64 seeds & 4 flush rounds.
+fn test_torn_sector_power_cuts() {
+    let dir = temp_dir()!
+    let live = "{dir}/live"
+    let cfg = StoreConfig { use_binary: true, workers: 1, sync: false, base_cache_mb: 16, commit_each_flush: true }
+    var store = SectionStore.new(live, cfg)
+
+    // Seed round 0 with 8 chunks so a valid committed baseline exists on disk.
+    var prev_state = List<List<u8>>()
+    for i in 0..8i32 {
+        let b = make_chunk(i, 0, 1)
+        prev_state.push(b.copy())
+        store.stage_save(i, 0, b)
+    }
+    store.flush(0)!
+
+    var total_cuts = 0usize
+    for round in 1..5i32 {
+        let before_cnr = read("{live}/r.0.0.cnr")!
+        let before_commit = read("{live}/commit.sec")!
+
+        var next_state = List<List<u8>>()
+        for i in 0..8i32 {
+            let b = make_chunk(i, 0, i64(round * 100 + i))
+            next_state.push(b.copy())
+            store.stage_save(i, 0, b)
+        }
+        store.flush(0)!
+
+        let after_cnr = read("{live}/r.0.0.cnr")!
+        let after_commit = read("{live}/commit.sec")!
+
+        // Phase A: 16 torn-sector cuts of r.0.0.cnr while commit.sec is still at `before_commit`.
+        for s in 0..16u64 {
+            let seed = u64.wrap(round) * 10007u64 + s * 7919u64 + 1337u64
+            let torn_cnr = tear_512(before_cnr, after_cnr, seed)
+            let cdir = "{dir}/cut_a_{round}_{s}"
+            make_dir_all(cdir)!
+            write("{cdir}/r.0.0.cnr", torn_cnr)!
+            write("{cdir}/commit.sec", before_commit)!
+
+            var probe = SectionStore.new(cdir, cfg)
+            // Must recover cleanly to either complete `prev_state` or complete `next_state`.
+            var saw_prev = false
+            var saw_next = false
+            for i in 0..8i32 {
+                let got = probe.load(i, 0)!!
+                if got == prev_state[usize.wrap(i)] {
+                    saw_prev = true
+                } else if got == next_state[usize.wrap(i)] {
+                    saw_next = true
+                } else {
+                    panic("torn-sector cut produced corrupted chunk ({i},0) at round={round} seed={s}")
+                }
+            }
+            if saw_prev and saw_next {
+                panic("torn-sector cut mixed generations across chunks at round={round} seed={s}")
+            }
+            probe.close()!
+            remove_dir_all(cdir)!
+            total_cuts += 1
+        }
+
+        // Phase B: 8 torn-sector cuts of commit.sec after r.0.0.cnr is fully synced.
+        for s in 0..8u64 {
+            let seed = u64.wrap(round) * 31337u64 + s * 4099u64 + 99u64
+            let torn_commit = tear_512(before_commit, after_commit, seed)
+            let cdir = "{dir}/cut_b_{round}_{s}"
+            make_dir_all(cdir)!
+            write("{cdir}/r.0.0.cnr", after_cnr)!
+            write("{cdir}/commit.sec", torn_commit)!
+
+            var probe = SectionStore.new(cdir, cfg)
+            for i in 0..8i32 {
+                let got = probe.load(i, 0)!!
+                if got != next_state[usize.wrap(i)] {
+                    panic("torn commit.sec lost synced chunk ({i},0) at round={round} seed={s}")
+                }
+            }
+            probe.close()!
+            remove_dir_all(cdir)!
+            total_cuts += 1
+        }
+
+        prev_state = next_state
+    }
+
+    store.close()!
+    remove_dir_all(dir)!
+    println("  [1/5] torn-sector power cuts: {total_cuts} crash images verified (0 lost, 0 mixed, 0 corrupt)")
+}
+
+/// 2. Clean-close 1-bit flip in a root slot refuses & persists FLAG_REFUSED
+///    even after later sibling region commits advance commit.sec.
+fn test_clean_close_bitflip_and_refused_persistence() {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    let cfg = StoreConfig { use_binary: false, workers: 1, sync: false, base_cache_mb: 8, commit_each_flush: true }
+
+    var s1 = SectionStore.new(folder, cfg)
+    s1.stage_save(0, 0, make_chunk(0, 0, 1))
+    s1.stage_save(32, 0, make_chunk(32, 0, 1))
+    s1.flush(0)!
+    // Second flush populates both root slots of r.0.0.cnr.
+    s1.stage_save(0, 0, make_chunk(0, 0, 2))
+    s1.flush(0)!
+    s1.close()!
+
+    // Flip 1 bit in slot 0 of r.0.0.cnr (clean shutdown -> bit-rot, not crash).
+    let rpath = "{folder}/r.0.0.cnr"
+    let orig = read(rpath)!
+    write_parts(rpath, [(40, [orig[40] ^ 1])], false)!
+
+    var s2 = SectionStore.new(folder, cfg)
+    match s2.load(0, 0) {
+        ok(_) => panic("accepted clean-close root-slot bit-flip"),
+        err(_) => {},
+    }
+    match s2.close() { ok => {}, err(_) => {} }
+
+    // Advance commit.sec by 5 flushes on sibling region (1, 0).
+    var s3 = SectionStore.new(folder, cfg)
+    for k in 1..6i64 {
+        s3.stage_save(32, 0, make_chunk(32, 0, k + 10))
+        s3.flush(0)!
+    }
+    // Sibling region (1, 0) stays completely healthy.
+    if s3.load(32, 0)!! != make_chunk(32, 0, 15) { panic("sibling region corrupted") }
+    // Refused region (0, 0) MUST STILL fail closed despite commit.sec advancing.
+    match s3.load(0, 0) {
+        ok(_) => panic("FLAG_REFUSED was masked by later sibling commits"),
+        err(_) => {},
+    }
+    match s3.close() { ok => {}, err(_) => {} }
+
+    remove_dir_all(dir)!
+    println("  [2/5] clean-close bit-flip & FLAG_REFUSED persistence across sibling commits: ok")
+}
+
+/// 3. Uncommitted torn payload over a damaged fallback root slot must refuse
+///    and persist FLAG_REFUSED (never silently drop chunks).
+fn test_uncommitted_torn_payload_over_damaged_fallback() {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    let cfg = StoreConfig { use_binary: false, workers: 1, sync: false, base_cache_mb: 8, commit_each_flush: true }
+
+    var s1 = SectionStore.new(folder, cfg)
+    // Gen 1 -> slot 0
+    s1.stage_save(0, 0, make_chunk(0, 0, 1))
+    s1.stage_save(32, 0, make_chunk(32, 0, 1))
+    s1.flush(0)!
+    // Gen 2 -> slot 1
+    s1.stage_save(0, 0, make_chunk(0, 0, 2))
+    s1.flush(0)!
+    // Snapshot dirty commit.sec (committed_flush = 2, FLAG_CLEAN = 0) before gen 3.
+    let pre_gen3_commit = read("{folder}/commit.sec")!
+    // Gen 3 -> slot 0 (overwrites gen 1, fallback is slot 1 = gen 2)
+    s1.stage_save(0, 0, make_chunk(0, 0, 3))
+    s1.flush(0)!
+    s1.close()!
+
+    // Simulate unclean crash before commit.sec committed gen 3:
+    // restore pre_gen3_commit, corrupt gen 3 payload AND damage fallback slot 1.
+    write("{folder}/commit.sec", pre_gen3_commit)!
+    let rpath = "{folder}/r.0.0.cnr"
+    let raw = read(rpath)!
+    // Corrupt fallback slot 1 header AND corrupt payload area of gen 3 (near end of file).
+    let payload_off = u64(raw.len() - 16)
+    write_parts(rpath, [
+        (u64(SLOT_SIZE + 40), [raw[SLOT_SIZE + 40] ^ 1]),
+        (payload_off, [raw[raw.len() - 16] ^ 0xFF]),
+    ], false)!
+
+    var s2 = SectionStore.new(folder, cfg)
+    match s2.load(0, 0) {
+        ok(_) => panic("accepted uncommitted torn payload with damaged fallback"),
+        err(_) => {},
+    }
+    match s2.close() { ok => {}, err(_) => {} }
+
+    // Advance commit.sec past gen 3 via sibling writes; (0, 0) must remain refused.
+    var s3 = SectionStore.new(folder, cfg)
+    for k in 1..5i64 {
+        s3.stage_save(32, 0, make_chunk(32, 0, k + 20))
+        s3.flush(0)!
+    }
+    match s3.load(0, 0) {
+        ok(_) => panic("damaged fallback refusal cleared by later sibling commits"),
+        err(_) => {},
+    }
+    match s3.close() { ok => {}, err(_) => {} }
+
+    remove_dir_all(dir)!
+    println("  [3/5] uncommitted torn payload over damaged fallback refusal: ok")
+}
+
+/// 4. Per-key monotonic revision CAS + durable tombstones surviving compaction.
+fn test_revisions_and_tombstones_across_compaction() {
+    let dir = temp_dir()!
+    let root = "{dir}/storage/section_store"
+    var ds = DimensionStore.new(root, false, false, 8)
+    if ds.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none {
+        panic("open failed")
+    }
+
+    let c1 = make_chunk(0, 0, 10)
+    let c2 = make_chunk(0, 0, 20)
+    let e1 = make_entity_nbt(4)
+    let e2 = make_entity_nbt(9)
+
+    // Chunk save CAS: 0->1 accepted, 0->1 redelivery idempotent, 0->2 conflict, 1->2 accepted.
+    match ds.save_checked(RecordKind.Chunk, 0, 0, 0, 1, c1.copy()) {
+        OpResult.Accepted(r) => if r != 1 { panic("expected rev 1") },
+        _ => panic("save 0->1 should be accepted"),
+    }
+    match ds.save_checked(RecordKind.Chunk, 0, 0, 0, 1, c1.copy()) {
+        OpResult.Idempotent(r) => if r != 1 { panic("expected idempotent rev 1") },
+        _ => panic("redelivery 0->1 should be idempotent"),
+    }
+    match ds.save_checked(RecordKind.Chunk, 0, 0, 0, 2, c2.copy()) {
+        OpResult.Conflict(cur) => if cur != 1 { panic("expected conflict cur=1") },
+        _ => panic("stale base 0->2 should conflict"),
+    }
+    match ds.save_checked(RecordKind.Chunk, 0, 0, 1, 2, c2.copy()) {
+        OpResult.Accepted(r) => if r != 2 { panic("expected rev 2") },
+        _ => panic("save 1->2 should be accepted"),
+    }
+
+    // Entities save -> flush -> revision-checked delete -> idempotent delete -> save conflict.
+    match ds.save_checked(RecordKind.Entities, 2, 3, 0, 1, e1.copy()) {
+        OpResult.Accepted(1) => {},
+        _ => panic("entity save 0->1 failed"),
+    }
+    if ds.flush() != none { panic("flush 1 failed") }
+
+    // Delete on Chunk/Poi must be Permanent.
+    match ds.delete_checked(RecordKind.Chunk, 0, 0, 2, 3) { OpResult.Permanent(_) => {}, _ => panic("chunk delete must be permanent") }
+    match ds.delete_checked(RecordKind.Poi, 0, 0, 0, 1) { OpResult.Permanent(_) => {}, _ => panic("poi delete must be permanent") }
+
+    // Stale base delete conflicts.
+    match ds.delete_checked(RecordKind.Entities, 2, 3, 0, 2) {
+        OpResult.Conflict(cur) => if cur != 1 { panic("expected conflict cur=1") },
+        _ => panic("stale delete should conflict"),
+    }
+    // Valid delete 1->2 succeeds and stores durable tombstone rev 2.
+    match ds.delete_checked(RecordKind.Entities, 2, 3, 1, 2) {
+        OpResult.Accepted(2) => {},
+        _ => panic("delete 1->2 failed"),
+    }
+    // Redelivered delete 1->2 is idempotent.
+    match ds.delete_checked(RecordKind.Entities, 2, 3, 1, 2) {
+        OpResult.Idempotent(2) => {},
+        _ => panic("redelivered delete 1->2 should be idempotent"),
+    }
+    // Save at rev 2 against a tombstone at rev 2 MUST conflict (not idempotent!).
+    match ds.save_checked(RecordKind.Entities, 2, 3, 1, 2, e1.copy()) {
+        OpResult.Conflict(2) => {},
+        _ => panic("save colliding with tombstone rev 2 must conflict"),
+    }
+    if ds.flush() != none { panic("flush 2 failed") }
+
+    // Trigger compaction on the entities region itself (>= 4 KiB dead space) so
+    // we prove tombstones survive a real temp-file + rename_synced rewrite.
+    let big_ent = make_chunk(4, 4, 77)
+    match ds.save_checked(RecordKind.Entities, 4, 4, 0, 1, big_ent.copy()) { OpResult.Accepted(1) => {}, _ => panic("e4 save") }
+    if ds.flush() != none { panic("flush 3 failed") }
+    match ds.save_checked(RecordKind.Entities, 4, 4, 1, 2, make_chunk(4, 4, 78)) { OpResult.Accepted(2) => {}, _ => panic("e4 edit") }
+    if ds.flush() != none { panic("flush 4 failed") }
+    let mstats = ds.maintain(0)
+    if mstats.regions_compacted == 0 { panic("expected compaction to run") }
+    ds.close()
+
+    // Reopen fresh DimensionStore and verify tombstone rev 2 survived compaction!
+    var ds2 = DimensionStore.new(root, false, false, 8)
+    if ds2.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none {
+        panic("reopen failed")
+    }
+    match ds2.load(RecordKind.Entities, 2, 3) {
+        InstanceRead.Absent => {},
+        _ => panic("tombstoned entity revived after compaction"),
+    }
+    match ds2.save_checked(RecordKind.Entities, 2, 3, 0, 1, e1.copy()) {
+        OpResult.Conflict(2) => {},
+        _ => panic("stale save base=0 did not see tombstone rev=2 after compaction"),
+    }
+    match ds2.save_checked(RecordKind.Entities, 2, 3, 1, 3, e1.copy()) {
+        OpResult.Conflict(2) => {},
+        _ => panic("stale save base=1 did not see tombstone rev=2 after compaction"),
+    }
+    match ds2.delete_checked(RecordKind.Entities, 2, 3, 1, 2) {
+        OpResult.Idempotent(2) => {},
+        _ => panic("redelivered delete after compaction should be idempotent"),
+    }
+    // Revival with matching base_rev=2 succeeds at rev 3.
+    match ds2.save_checked(RecordKind.Entities, 2, 3, 2, 3, e2.copy()) {
+        OpResult.Accepted(3) => {},
+        _ => panic("revival save 2->3 failed"),
+    }
+    if ds2.flush() != none { panic("flush revival failed") }
+    match ds2.load(RecordKind.Entities, 2, 3) {
+        InstanceRead.Present(b) => if b != e2 { panic("revived entity mismatch") },
+        _ => panic("revived entity missing"),
+    }
+    ds2.close()
+
+    remove_dir_all(dir)!
+    println("  [4/5] revision CAS & durable tombstones across compaction: ok")
+}
+
+/// 5. Budgeted compaction merges delta patches, reclaims dead space & shrinks files.
+fn test_compaction_reclaims_space_and_respects_budget() {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    let cfg = StoreConfig { use_binary: true, workers: 1, sync: false, base_cache_mb: 16, commit_each_flush: true }
+    var store = SectionStore.new(folder, cfg)
+
+    // Populate 32 chunks in region (0, 0) and 32 chunks in region (1, 0).
+    for i in 0..32i32 {
+        store.stage_save(i, 0, make_chunk(i, 0, 1))
+        store.stage_save(32 + i, 0, make_chunk(32 + i, 0, 1))
+    }
+    store.flush(0)!
+
+    // Edit all 64 chunks across 4 cycles so delta patches accumulate.
+    for cyc in 2..6i64 {
+        for i in 0..32i32 {
+            store.stage_save(i, 0, make_chunk(i, 0, cyc))
+            store.stage_save(32 + i, 0, make_chunk(32 + i, 0, cyc))
+        }
+        store.flush(0)!
+    }
+    // Delete 24 of the 32 chunks in region (0, 0) to leave significant dead tail space.
+    for i in 8..32i32 {
+        store.stage_delete(i, 0)
+    }
+    store.flush(0)!
+
+    let size0_before = metadata("{folder}/r.0.0.cnr")!.size
+    let size1_before = metadata("{folder}/r.1.0.cnr")!.size
+
+    // Budget=1 byte -> must compact strictly 1 region per maintain() call.
+    let s1 = store.maintain(1)!
+    if s1.regions_compacted != 1 { panic("budget=1 should compact exactly 1 region, got {s1.regions_compacted}") }
+    // Unlimited budget -> compacts the second region.
+    let s2 = store.maintain(0)!
+    if s2.regions_compacted != 1 { panic("second maintain should compact remaining 1 region, got {s2.regions_compacted}") }
+    // Third pass -> nothing left to compact.
+    let s3 = store.maintain(0)!
+    if s3.regions_compacted != 0 { panic("third maintain should be a no-op") }
+    store.close()!
+
+    let size0_after = metadata("{folder}/r.0.0.cnr")!.size
+    let size1_after = metadata("{folder}/r.1.0.cnr")!.size
+    if size0_after >= size0_before {
+        panic("compaction failed to shrink r.0.0.cnr: before={size0_before} after={size0_after}")
+    }
+    if size0_after < u64(HEADER_SIZE) or size1_after < u64(HEADER_SIZE) {
+        panic("compacted file truncated below HEADER_SIZE")
+    }
+
+    // Verify zero patches remain and every surviving chunk matches byte-for-byte.
+    let rf0 = open_existing(folder, 0, 0)!!
+    for i in 0..8usize {
+        let rec = rf0.read_records(i)!!
+        if not rec.patch.is_empty() { panic("patch remained after compaction in slot {i}") }
+    }
+    rf0.close()!
+
+    var reopened = SectionStore.new(folder, cfg)
+    for i in 0..8i32 {
+        if reopened.load(i, 0)!! != make_chunk(i, 0, 5) { panic("surviving chunk ({i},0) mismatch") }
+    }
+    for i in 8..32i32 {
+        if reopened.load(i, 0)! != none { panic("deleted chunk ({i},0) revived") }
+    }
+    for i in 0..32i32 {
+        if reopened.load(32 + i, 0)!! != make_chunk(32 + i, 0, 5) { panic("region (1,0) chunk {i} mismatch") }
+    }
+    reopened.close()!
+
+    remove_dir_all(dir)!
+    println("  [5/5] budgeted compaction & reclamation: r.0.0 {size0_before} -> {size0_after} B, r.1.0 {size1_before} -> {size1_after} B: ok")
+}
+
+pub fn main() {
+    println("running crash, fault-injection, revision & compaction tests...")
+    test_torn_sector_power_cuts()
+    test_clean_close_bitflip_and_refused_persistence()
+    test_uncommitted_torn_payload_over_damaged_fallback()
+    test_revisions_and_tombstones_across_compaction()
+    test_compaction_reclaims_space_and_respects_budget()
+    println("ok (all crash/fault/revision/compaction tests passed)")
+}

@@ -3,7 +3,8 @@
 /// (`--safe-only` + `--fuel`), blessing only `calcite.abi`.
 ///
 /// Aligned with Calcite `docs/plugins/STORAGE.md` (D2281 / D2290):
-/// - Claims `""` once rather than individual dimension names (worlds are pinned explicitly).
+/// - Claims target `"section_store"` (never `""`, which STORAGE.md refuses for storage,
+///   and never per-dimension names).
 /// - Never spawns `std.pool.Pool` threads inside plugin calls (`workers = 1`).
 /// - Never calls `server_now_millis` (disallowed in `worldgen` scope).
 /// - Never returns negative `STATUS_IO_ERROR` from op handlers (negative ABI statuses
@@ -69,7 +70,13 @@ fn load_config(ctx: u64) -> PluginConfig {
     // a plugin call is disallowed by the host runtime (`STORAGE.md` D2281).
     return PluginConfig {
         data_dir: data_dir,
-        store: StoreConfig { use_binary: use_binary, workers: 1, sync: sync, base_cache_mb: 64 },
+        store: StoreConfig {
+            use_binary: use_binary,
+            workers: 1,
+            sync: sync,
+            base_cache_mb: 64,
+            commit_each_flush: true,
+        },
     }
 }
 
@@ -91,9 +98,9 @@ fn on_load(ctx: u64) -> i32 {
     _ = abi.config_write_default(ctx, String(DEFAULT_CONFIG))
     let cfg = load_config(ctx)
     var handle = 0u64
-    let status = abi.provider_claim(ctx, PROVIDER_CHUNK_STORAGE, String(""), PROVIDER_MODE_REPLACE, 0, mut handle)
+    let status = abi.provider_claim(ctx, PROVIDER_CHUNK_STORAGE, String("section_store"), PROVIDER_MODE_REPLACE, 0, mut handle)
     if status < 0 {
-        _ = abi.log(ctx, LOG_LEVEL_WARN, "section_store: provider_claim(\"\") returned {status}")
+        _ = abi.log(ctx, LOG_LEVEL_WARN, "section_store: provider_claim(\"section_store\") returned {status}")
         return status
     }
     _ = registration.set(0u32, i64.wrap(handle))

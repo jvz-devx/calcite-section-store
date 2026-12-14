@@ -125,14 +125,24 @@ fn test_mode(use_binary: bool) {
     if reopened.load(-1, -1)!! != b21 { panic("b21 mismatch") }
     reopened.close()!
 
-    // Single-slot corruption falls back to previous valid root slot; dual-slot fails closed.
+    // Single-slot corruption under commit_each_flush=false falls back to previous valid root slot.
     let path = "{folder}/r.-1.-1.cnr"
     let bytes = read(path)!
     write_parts(path, [(32, [bytes[32] ^ 1])], true)!
-    var fallback = SectionStore.new(folder, cfg)
+    var cfg_relaxed = cfg
+    cfg_relaxed.commit_each_flush = false
+    var fallback = SectionStore.new(folder, cfg_relaxed)
     _ = fallback.load(-1, -1)!
     fallback.close()!
 
+    // Under default commit_each_flush=true after a clean close, a 1-bit flip in a root slot
+    // is bit-rot (not a torn crash write) and must refuse + persist FLAG_REFUSED.
+    write_parts(path, [(32, [bytes[32] ^ 1])], true)!
+    var strict_rot = SectionStore.new(folder, cfg)
+    match strict_rot.load(-1, -1) { ok(_) => panic("accepted clean-close single-slot bit-rot"), err(_) => {} }
+    match strict_rot.close() { ok => {}, err(_) => {} }
+
+    // Dual-slot corruption always fails closed.
     write_parts(path, [(32, [bytes[32] ^ 1]), (u64(SLOT_SIZE + 32), [bytes[SLOT_SIZE + 32] ^ 1])], true)!
     var broken = SectionStore.new(folder, cfg)
     match broken.load(-1, -1) { ok(_) => panic("accepted dual-corrupt region"), err(_) => {} }

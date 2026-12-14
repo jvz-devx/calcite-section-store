@@ -1,0 +1,233 @@
+/// Two-sector global commit file (`commit.sec`) tracking the highest committed
+/// flush sequence and clean-shutdown state across all regions in a store.
+///
+/// Layout: two independent 512-byte sectors (1,024 bytes total) so a torn
+/// 512-byte sector write to the alternating copy can never corrupt the prior
+/// durable copy. Each copy stores:
+///   0..4   magic ("CCM1" = 0x314D4343)
+///   4..6   version (1)
+///   6..8   flags (bit 0 = CLEAN)
+///   8..16  seq (monotonic copy write counter, >= 1)
+///   16..24 committed_flush (highest durable flush sequence)
+///   24..32 xxh64 over bytes 0..32 with 24..32 zeroed
+/// Zero `unsafe`.
+module src.commit
+
+import std.bytes.{set_u16_le, set_u32_le, set_u64_le, u16_le, u32_le, u64_le}
+import std.fs.{File, FsError, Kind, kind, make_dir_all, open}
+import std.zstd.{xxh64}
+
+pub const COMMIT_SECTOR: usize = 512
+pub const COMMIT_FILE_SIZE: usize = 1024
+const COMMIT_MAGIC: u32 = 0x314D4343
+const COMMIT_VERSION: u16 = 1
+const FLAG_CLEAN: u16 = 1
+
+struct CommitRecord {
+    seq: u64
+    committed_flush: u64
+    clean: bool
+}
+
+fn encode_copy(seq: u64, committed_flush: u64, clean: bool) -> List<u8> {
+    var buf: List<u8> = [0; COMMIT_SECTOR]
+    set_u32_le(mut buf, 0, COMMIT_MAGIC)
+    set_u16_le(mut buf, 4, COMMIT_VERSION)
+    set_u16_le(mut buf, 6, if clean { FLAG_CLEAN } else { 0u16 })
+    set_u64_le(mut buf, 8, seq)
+    set_u64_le(mut buf, 16, committed_flush)
+    set_u64_le(mut buf, 24, 0)
+    let sum = xxh64(buf[..32])
+    set_u64_le(mut buf, 24, sum)
+    return buf
+}
+
+fn decode_copy(bytes: List<u8>, off: usize) -> CommitRecord? {
+    if bytes.len() < off + 32 { return none }
+    if u32_le(bytes, off) != COMMIT_MAGIC or u16_le(bytes, off + 4) != COMMIT_VERSION {
+        return none
+    }
+    let flags = u16_le(bytes, off + 6)
+    if (flags & (0xFFFFu16 ^ FLAG_CLEAN)) != 0 { return none }
+    let seq = u64_le(bytes, off + 8)
+    if seq == 0 { return none }
+    let flush = u64_le(bytes, off + 16)
+    let expected = u64_le(bytes, off + 24)
+    var head = bytes[off..off + 32].copy()
+    set_u64_le(mut head, 24, 0)
+    if xxh64(head) != expected { return none }
+    return some(CommitRecord {
+        seq: seq,
+        committed_flush: flush,
+        clean: (flags & FLAG_CLEAN) != 0,
+    })
+}
+
+pub struct CommitLog {
+    path: String
+    folder: String
+    sync: bool
+    handle: File? = none
+    active_copy: usize = 0
+    pub seq: u64 = 0
+    pub committed_flush: u64 = 0
+    pub next_flush: u64 = 1
+    pub was_clean: bool = true
+    pub initialized: bool = false
+    dirty_written: bool = false
+}
+
+impl CommitLog {
+    pub fn new(folder: String, sync: bool) -> CommitLog {
+        return CommitLog {
+            path: "{folder}/commit.sec",
+            folder: folder.copy(),
+            sync: sync,
+        }
+    }
+
+    /// Loads `commit.sec` if it already exists on disk. Refuses a corrupt file
+    /// rather than treating it as empty.
+    pub fn ensure_loaded(mut self) ! FsError {
+        if self.initialized { return }
+        match try kind(self.path) {
+            none => {
+                self.was_clean = true
+                self.committed_flush = 0
+                self.next_flush = 1
+                self.initialized = true
+                return
+            },
+            some(Kind.File) => {},
+            _ => fail FsError.BadPath,
+        }
+        let f = try open(self.path)
+        let size = match f.size() {
+            ok(s) => s,
+            err(e) => {
+                match f.close() { ok => {}, err(_) => {} }
+                fail e
+            },
+        }
+        if size < u64(COMMIT_FILE_SIZE) {
+            match f.close() { ok => {}, err(_) => {} }
+            fail FsError.BadPath
+        }
+        let bytes = match f.read_part(0, COMMIT_FILE_SIZE) {
+            ok(b) => b,
+            err(e) => {
+                match f.close() { ok => {}, err(_) => {} }
+                fail e
+            },
+        }
+        let c0 = decode_copy(bytes, 0)
+        let c1 = decode_copy(bytes, COMMIT_SECTOR)
+        var chosen_copy = 0usize
+        var chosen: CommitRecord? = none
+        if let a = c0 {
+            chosen_copy = 0
+            chosen = some(a)
+        }
+        if let b = c1 {
+            if chosen == none or b.seq > chosen!.seq {
+                chosen_copy = 1
+                chosen = some(b)
+            }
+        }
+        let rec = match chosen {
+            some(r) => r,
+            none => {
+                match f.close() { ok => {}, err(_) => {} }
+                fail FsError.BadPath
+            },
+        }
+        self.handle = some(f)
+        self.active_copy = chosen_copy
+        self.seq = rec.seq
+        self.committed_flush = rec.committed_flush
+        self.next_flush = rec.committed_flush + 1
+        self.was_clean = rec.clean
+        self.dirty_written = not rec.clean
+        self.initialized = true
+    }
+
+    /// Marks the commit file dirty before the first write after a clean open,
+    /// so an unclean stop mid-flush cannot masquerade as a clean shutdown.
+    pub fn begin_write(mut self) -> u64 ! FsError {
+        try self.ensure_loaded()
+        if not self.dirty_written and self.handle != none {
+            let cur = self.committed_flush
+            try self.write_state(cur, false)
+            self.dirty_written = true
+        }
+        let gen = self.next_flush
+        self.next_flush += 1
+        return gen
+    }
+
+    /// Advances the durable commit floor to `flush_seq` after region files are synced.
+    pub fn commit(mut self, flush_seq: u64) ! FsError {
+        try self.ensure_loaded()
+        let next_committed = if flush_seq > self.committed_flush { flush_seq } else { self.committed_flush }
+        try self.write_state(next_committed, false)
+        self.committed_flush = next_committed
+        if self.next_flush <= next_committed {
+            self.next_flush = next_committed + 1
+        }
+        self.dirty_written = true
+    }
+
+    /// Writes a clean-shutdown marker and closes `commit.sec`.
+    pub fn close_clean(mut self) ! FsError {
+        var io_err: FsError? = none
+        if self.initialized and (self.handle != none or self.committed_flush > 0) {
+            let cur = self.committed_flush
+            match self.write_state(cur, true) {
+                ok => {},
+                err(e) => io_err = some(e),
+            }
+        }
+        if let f = self.handle.take() {
+            match f.close() {
+                ok => {},
+                err(e) => if io_err == none { io_err = some(e) },
+            }
+        }
+        if let e = io_err { fail e }
+    }
+
+    /// Closes `commit.sec` without writing a clean marker (used when blocked/damaged).
+    pub fn close_dirty(mut self) {
+        if let f = self.handle.take() {
+            match f.close() { ok => {}, err(_) => {} }
+        }
+    }
+
+    fn write_state(mut self, committed_flush: u64, clean: bool) ! FsError {
+        if self.seq == u64.MAX { fail FsError.BadPath }
+        let next_seq = self.seq + 1
+        let copy = encode_copy(next_seq, committed_flush, clean)
+        if self.handle == none {
+            try make_dir_all(self.folder)
+            let f = try open(self.path)
+            var full: List<u8> = [0; COMMIT_FILE_SIZE]
+            for i in 0..COMMIT_SECTOR { full[i] = copy[i] }
+            match f.write_parts([(0, full)], self.sync) {
+                ok => {},
+                err(e) => {
+                    match f.close() { ok => {}, err(_) => {} }
+                    fail e
+                },
+            }
+            self.handle = some(f)
+            self.active_copy = 0
+            self.seq = next_seq
+            return
+        }
+        let next_copy = 1usize - self.active_copy
+        let off = u64(next_copy * COMMIT_SECTOR)
+        try self.handle!.write_parts([(off, copy)], self.sync)
+        self.active_copy = next_copy
+        self.seq = next_seq
+    }
+}
