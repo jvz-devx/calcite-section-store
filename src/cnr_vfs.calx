@@ -62,6 +62,14 @@ const KIND_RAW_ZSTD: u8 = 3
 
 const MANIFEST_MAGIC: u32 = 0x31495243
 const COMMIT_MAGIC: u32 = 0x334D4343
+const EPOCH_MAGIC: u32 = 0x31504543
+const STAGE_MAGIC: u32 = 0x31475453
+const STAGE_HEADER_SIZE: usize = 16
+const STAGE_SIZE: usize = STAGE_HEADER_SIZE + CNR3_SLOT_SIZE + 8
+
+const MAX_COMPACTIONS_PER_FLUSH: usize = 2
+const COMPACT_MIN_DATA_BYTES: u64 = 65536
+const COMPACT_MIN_RECLAIM_BYTES: u64 = 32768
 
 pub type Rev16 = [u8; 16]
 
@@ -136,6 +144,10 @@ fn manifest_rel_path(kind: StoreKind) -> String {
     return "{kind.dir()}/regions.idx"
 }
 
+fn stage_rel_path(region_path: String) -> String {
+    return "{region_path}.stage"
+}
+
 fn slot_off(i: usize) -> usize {
     return 32 + i * ENTRY_SIZE
 }
@@ -202,15 +214,25 @@ fn map_vfs(op: str, e: VfsError) -> CnrError {
     return CnrError.Failed(e.is_transient(), "{op}: {e.message()}")
 }
 
+struct DurableHeader {
+    existed: bool
+    slot: usize
+    gen: u64
+    table: List<u8>
+    file_size: u64
+}
+
 struct LoadedRegion {
     path: String
     rx: i32
     rz: i32
-    active_slot: usize
-    generation: u64
-    file_size: u64
+    durable_slot: usize
+    durable_gen: u64
+    durable_existed: bool
+    durable_table: List<u8>
     table: List<u8>
-    existed: bool
+    has_stage: bool
+    file_size: u64
 }
 
 fn verify_ranges(table: List<u8>, size: u64) -> bool {
@@ -261,7 +283,91 @@ fn verify_slot(header: List<u8>, off: usize, rx: i32, rz: i32, size: u64) -> (Li
     return some((table, u64_le(header, off + 16), (flags & FLAG_REFUSED) != 0))
 }
 
-fn load_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> LoadedRegion? ! CnrError {
+fn read_session_epoch(fs: dyn StoreFs) -> u64 ! CnrError {
+    let bytes = match fs.read(String("session.epoch")) {
+        ok(b) => b,
+        err(VfsError.NotFound) => return 0u64,
+        err(e) => fail map_vfs("session.epoch read", e),
+    }
+    if bytes.len() != 20 or u32_le(bytes, 0) != EPOCH_MAGIC {
+        fail CnrError.Corrupt(String("corrupt session.epoch header"))
+    }
+    let expected = u64_le(bytes, 12)
+    if xxh64(bytes[..12]) != expected {
+        fail CnrError.Corrupt(String("session.epoch checksum mismatch"))
+    }
+    return u64_le(bytes, 4)
+}
+
+fn write_session_epoch(fs: dyn StoreFs, epoch: u64) ! CnrError {
+    var out = List<u8>()
+    put_u32_le(mut out, EPOCH_MAGIC)
+    put_u64_le(mut out, epoch)
+    let sum = xxh64(out)
+    put_u64_le(mut out, sum)
+    match fs.replace(String("session.epoch"), out) {
+        ok => {},
+        err(e) => fail map_vfs("session.epoch replace", e),
+    }
+}
+
+fn read_dirty_entries(fs: dyn StoreFs) -> List<(StoreKind, i32, i32)> ! CnrError {
+    var out = List<(StoreKind, i32, i32)>()
+    var seen = Set<String>()
+    match fs.read(String("dirty.log")) {
+        ok(bytes) => {
+            var at = 0usize
+            while at + 12 <= bytes.len() {
+                let kb = u8.wrap(u32_le(bytes, at))
+                let rx = i32_le(bytes, at + 4)
+                let rz = i32_le(bytes, at + 8)
+                if let k = StoreKind.from_byte(kb) {
+                    let key = "{kb}:{rx}:{rz}"
+                    if not seen.contains(key) {
+                        seen.insert(key)
+                        out.push((k, rx, rz))
+                    }
+                }
+                at += 12
+            }
+        },
+        err(VfsError.NotFound) => {},
+        err(e) => fail map_vfs("dirty.log read", e),
+    }
+    return out
+}
+
+fn is_region_in_manifest(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> bool ! CnrError {
+    let mpath = manifest_rel_path(kind)
+    let list = match fs.read(mpath) {
+        ok(b) => try decode_manifest(b),
+        err(VfsError.NotFound) => return false,
+        err(e) => fail map_vfs("manifest read", e),
+    }
+    for pair in list {
+        if pair.0 == rx and pair.1 == rz { return true }
+    }
+    return false
+}
+
+fn read_valid_stage(fs: dyn StoreFs, path: String, rx: i32, rz: i32, file_size: u64, epoch: u64) -> List<u8>? {
+    let spath = stage_rel_path(path)
+    let bytes = match fs.read(spath) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    if bytes.len() != STAGE_SIZE { return none }
+    if u32_le(bytes, 0) != STAGE_MAGIC { return none }
+    if u64_le(bytes, 8) != epoch { return none }
+    let expected = u64_le(bytes, STAGE_HEADER_SIZE + CNR3_SLOT_SIZE)
+    if xxh64(bytes[..STAGE_HEADER_SIZE + CNR3_SLOT_SIZE]) != expected { return none }
+    let table_slice = bytes[STAGE_HEADER_SIZE..STAGE_HEADER_SIZE + CNR3_SLOT_SIZE].copy()
+    let verified = verify_slot(table_slice, 0, rx, rz, file_size) else return none
+    if verified.2 { return none }
+    return some(verified.0)
+}
+
+fn load_durable_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> DurableHeader? ! CnrError {
     let path = region_rel_path(kind, rx, rz)
     let fsize = match fs.size(path.copy()) {
         ok(s) => s,
@@ -269,7 +375,10 @@ fn load_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> LoadedRegi
         err(e) => fail map_vfs("size", e),
     }
     if fsize < u64(CNR3_HEADER_SIZE) {
-        fail CnrError.Corrupt("{path}: truncated header ({fsize} < {CNR3_HEADER_SIZE})")
+        if try is_region_in_manifest(fs, kind, rx, rz) {
+            fail CnrError.Corrupt("{path}: truncated header ({fsize} < {CNR3_HEADER_SIZE})")
+        }
+        return none
     }
     let header = match read_range(fs, path.copy(), 0, CNR3_HEADER_SIZE) {
         ok(b) => b,
@@ -306,6 +415,21 @@ fn load_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> LoadedRegi
         }
     }
     if not have {
+        // An uncommitted brand-new region file (never durably flushed / registered in manifest)
+        // has an all-zero header before its first Flush, or a torn slot 0 if a crash occurred
+        // before its first durable commit completed.
+        if not try is_region_in_manifest(fs, kind, rx, rz) {
+            if not slot_is_nonzero(header, 0) and not slot_is_nonzero(header, CNR3_SLOT_SIZE) {
+                return some(DurableHeader {
+                    existed: false,
+                    slot: 1,
+                    gen: 0,
+                    table: empty_table(rx, rz),
+                    file_size: fsize,
+                })
+            }
+            return none
+        }
         fail CnrError.Corrupt("{path}: both root slots failed verification")
     }
     if chosen_refused {
@@ -314,31 +438,75 @@ fn load_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> LoadedRegi
     if chosen_slot == 0 and not s1_valid and slot_is_nonzero(header, CNR3_SLOT_SIZE) and chosen_gen == 0 {
         fail CnrError.Corrupt("{path}: non-zero invalid backup slot on generation 0")
     }
-    return some(LoadedRegion {
-        path: path,
-        rx: rx,
-        rz: rz,
-        active_slot: chosen_slot,
-        generation: chosen_gen,
-        file_size: fsize,
-        table: chosen_table,
+    return some(DurableHeader {
         existed: true,
+        slot: chosen_slot,
+        gen: chosen_gen,
+        table: chosen_table,
+        file_size: fsize,
     })
+}
+
+fn load_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> LoadedRegion? ! CnrError {
+    let path = region_rel_path(kind, rx, rz)
+    let epoch = try read_session_epoch(fs)
+    let dur = try load_durable_region(fs, kind, rx, rz)
+    let fsize = if let d = dur { d.file_size } else { u64(CNR3_HEADER_SIZE) }
+    let staged = read_valid_stage(fs, path.copy(), rx, rz, fsize, epoch)
+
+    if let d = dur {
+        let has_stage = staged != none
+        if not d.existed and not has_stage {
+            return none
+        }
+        let working = if let st = staged { st } else { d.table.copy() }
+        return some(LoadedRegion {
+            path: path,
+            rx: rx,
+            rz: rz,
+            durable_slot: d.slot,
+            durable_gen: d.gen,
+            durable_existed: d.existed,
+            durable_table: d.table,
+            table: working,
+            has_stage: has_stage,
+            file_size: fsize,
+        })
+    }
+
+    if let st = staged {
+        return some(LoadedRegion {
+            path: path,
+            rx: rx,
+            rz: rz,
+            durable_slot: 1,
+            durable_gen: 0,
+            durable_existed: false,
+            durable_table: empty_table(rx, rz),
+            table: st,
+            has_stage: true,
+            file_size: fsize,
+        })
+    }
+    return none
 }
 
 fn load_or_new_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> LoadedRegion ! CnrError {
     if let loaded = try load_region(fs, kind, rx, rz) {
         return loaded
     }
+    let empty = empty_table(rx, rz)
     return LoadedRegion {
         path: region_rel_path(kind, rx, rz),
         rx: rx,
         rz: rz,
-        active_slot: 1,
-        generation: 0,
+        durable_slot: 1,
+        durable_gen: 0,
+        durable_existed: false,
+        durable_table: empty.copy(),
+        table: empty,
+        has_stage: false,
         file_size: u64(CNR3_HEADER_SIZE),
-        table: empty_table(rx, rz),
-        existed: false,
     }
 }
 
@@ -357,12 +525,68 @@ fn read_extent(fs: dyn StoreFs, path: String, start: u32, len: u32, expected_has
     return bytes
 }
 
-fn tail_unit(file_size: u64) -> u32 {
-    if file_size <= u64(CNR3_HEADER_SIZE) {
-        return 1u32
+fn append_table_extents(table: List<u8>, out: mut List<u64>) {
+    for i in 0..1024usize {
+        let base_at = slot_off(i)
+        for j in 0..2usize {
+            let at = base_at + j * 16
+            let start = u32_le(table, at)
+            let n = u32_le(table, at + 4)
+            if start != 0 and n != 0 {
+                out.push((u64(start) << 32) | u64(units(usize(n))))
+            }
+        }
     }
-    let data_bytes = usize.wrap(file_size - u64(CNR3_HEADER_SIZE))
-    return u32.wrap(units(data_bytes) + 1)
+}
+
+/// Collects all extent intervals reserved by BOTH the durable active root slot and
+/// the current staged working table so copy-on-write allocations never overwrite live
+/// or last-flushed durable extents while reusing freed holes in steady state.
+fn collect_reserved_extents(reg: LoadedRegion) -> List<u64> {
+    var reserved = List<u64>()
+    if reg.durable_existed {
+        append_table_extents(reg.durable_table, mut reserved)
+    }
+    append_table_extents(reg.table, mut reserved)
+    return reserved
+}
+
+/// First-fit copy-on-write extent allocator over 256-byte units.
+/// Allocates in the lowest free gap >= 1 disjoint from `reserved`, falling back to
+/// the lowest unit past the highest reserved extent, and marks the new span reserved.
+fn alloc_extent_unit(reserved: mut List<u64>, byte_len: usize) -> u32 {
+    let need = u32.wrap(units(byte_len))
+    reserved.sort()
+    var cursor = 1u32
+    for ext in reserved {
+        let s = u32.wrap(ext >> 32)
+        let n = u32.wrap(ext & 0xFFFFFFFF)
+        if s > cursor and s - cursor >= need {
+            break
+        }
+        let end = s + n
+        if end > cursor {
+            cursor = end
+        }
+    }
+    reserved.push((u64(cursor) << 32) | u64(need))
+    return cursor
+}
+
+fn live_extent_bytes(table: List<u8>) -> u64 {
+    var total = 0u64
+    for i in 0..1024usize {
+        let base_at = slot_off(i)
+        for j in 0..2usize {
+            let at = base_at + j * 16
+            let start = u32_le(table, at)
+            let n = u32_le(table, at + 4)
+            if start != 0 and n != 0 {
+                total += u64(units(usize(n)) * UNIT)
+            }
+        }
+    }
+    return total
 }
 
 fn pad_to_unit(bytes: List<u8>) -> List<u8> {
@@ -440,31 +664,31 @@ fn register_region_in_manifest(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i3
     }
 }
 
+/// Stages an uncommitted table update to `{path}.stage` tagged with the current
+/// `session.epoch` without touching the durable alternating root slots in `r.X.Z.cnr`.
+/// Zero `fsync`s on `Save`/`SaveSections`/`Delete`; durable root slots are published
+/// strictly AFTER payload extents are synced in `vfs_flush` / `vfs_close`.
 fn commit_region_table(fs: dyn StoreFs, kind: StoreKind, reg: mut LoadedRegion) ! CnrError {
-    let next_gen = reg.generation + 1
-    let next_slot = if reg.existed { 1 - reg.active_slot } else { 0usize }
+    let epoch = try read_session_epoch(fs)
+    let next_gen = reg.durable_gen + 1
     set_u64_le(mut reg.table, 16, next_gen)
     seal(mut reg.table)
-    let slot_offset = u64(next_slot * CNR3_SLOT_SIZE)
-    if not reg.existed {
-        // Ensure full 2-slot header exists with zeroed inactive slot on new file.
-        let zeros: List<u8> = [0; CNR3_SLOT_SIZE]
-        match write_range(fs, reg.path.copy(), u64(CNR3_SLOT_SIZE), zeros) {
-            ok => {},
-            err(e) => fail map_vfs("init backup slot", e),
-        }
+    if not reg.has_stage {
+        try append_dirty(fs, kind, reg.rx, reg.rz)
     }
-    match write_range(fs, reg.path.copy(), slot_offset, reg.table.copy()) {
+    var stage = List<u8>()
+    stage.reserve(STAGE_SIZE)
+    put_u32_le(mut stage, STAGE_MAGIC)
+    put_u32_le(mut stage, 0u32)
+    put_u64_le(mut stage, epoch)
+    stage.extend(reg.table.copy())
+    let sum = xxh64(stage)
+    put_u64_le(mut stage, sum)
+    match write_range(fs, stage_rel_path(reg.path.copy()), 0, stage) {
         ok => {},
-        err(e) => fail map_vfs("write root slot", e),
+        err(e) => fail map_vfs("write stage table", e),
     }
-    reg.active_slot = next_slot
-    reg.generation = next_gen
-    if not reg.existed {
-        reg.existed = true
-        try register_region_in_manifest(fs, kind, reg.rx, reg.rz)
-    }
-    try append_dirty(fs, kind, reg.rx, reg.rz)
+    reg.has_stage = true
 }
 
 fn set_extent(table: mut List<u8>, slot: usize, which: usize, start: u32, len: u32, hash: u64) {
@@ -586,21 +810,55 @@ fn read_section_state_from_slot(fs: dyn StoreFs, reg: LoadedRegion, slot: usize)
     return state
 }
 
-/// Validates `commit.sec` on `Open` (refuses corrupt commit file; missing is ok).
+fn remove_ignore_missing(fs: dyn StoreFs, name: String) ! CnrError {
+    match fs.remove(name) {
+        ok => {},
+        err(VfsError.NotFound) => {},
+        err(e) => fail map_vfs("remove", e),
+    }
+}
+
+/// Validates `commit.sec` on `Open` (refuses corrupt commit file; missing is ok),
+/// advances `session.epoch` to invalidate any uncommitted `.stage` files left by a
+/// prior crash before `Flush`, and removes leftover `dirty.log` / `.stage` / orphan
+/// uncommitted region files.
 pub fn verify_commit_file(fs: dyn StoreFs) -> u64 ! CnrError {
-    let bytes = match fs.read(String("commit.sec")) {
-        ok(b) => b,
-        err(VfsError.NotFound) => return 0u64,
+    let seq = match fs.read(String("commit.sec")) {
+        ok(bytes) => {
+            if bytes.len() != 20 or u32_le(bytes, 0) != COMMIT_MAGIC {
+                fail CnrError.Corrupt(String("corrupt commit.sec header"))
+            }
+            let expected = u64_le(bytes, 12)
+            if xxh64(bytes[..12]) != expected {
+                fail CnrError.Corrupt(String("commit.sec checksum mismatch"))
+            }
+            u64_le(bytes, 4)
+        },
+        err(VfsError.NotFound) => 0u64,
         err(e) => fail map_vfs("commit.sec read", e),
     }
-    if bytes.len() != 20 or u32_le(bytes, 0) != COMMIT_MAGIC {
-        fail CnrError.Corrupt(String("corrupt commit.sec header"))
+    let prev_epoch = try read_session_epoch(fs)
+    try write_session_epoch(fs, prev_epoch + 1)
+
+    // Clean up uncommitted staging files from any crashed prior session.
+    let stale_dirty = try read_dirty_entries(fs)
+    for item in stale_dirty {
+        let rpath = region_rel_path(item.0, item.1, item.2)
+        try remove_ignore_missing(fs, stage_rel_path(rpath.copy()))
+        if not try is_region_in_manifest(fs, item.0, item.1, item.2) {
+            // If the region file was never durably flushed, remove the uncommitted orphan
+            // unless it already has a valid durable slot 0 (crashed just before manifest update).
+            let keep = match load_durable_region(fs, item.0, item.1, item.2) {
+                ok(some(d)) => d.existed,
+                _ => false,
+            }
+            if not keep {
+                try remove_ignore_missing(fs, rpath)
+            }
+        }
     }
-    let expected = u64_le(bytes, 12)
-    if xxh64(bytes[..12]) != expected {
-        fail CnrError.Corrupt(String("commit.sec checksum mismatch"))
-    }
-    return u64_le(bytes, 4)
+    try remove_ignore_missing(fs, String("dirty.log"))
+    return seq
 }
 
 fn write_commit_file(fs: dyn StoreFs, seq: u64) ! CnrError {
@@ -765,32 +1023,35 @@ pub fn vfs_save_record(fs: dyn StoreFs, kind: StoreKind, cx: i32, cz: i32, base_
         new_base = try encode_raw_zstd(nbt)
     }
 
-    // Allocate extents at tail (copy-on-write, never overwrites active extents).
-    var cursor = tail_unit(reg.file_size)
+    // Allocate extents using copy-on-write first-fit over holes disjoint from both
+    // the durable root slot and the current staged table.
+    var reserved = collect_reserved_extents(reg)
     if not reuse_base {
+        let start = alloc_extent_unit(mut reserved, new_base.len())
         let padded = pad_to_unit(new_base)
-        let off = data_offset(cursor)
+        let off = data_offset(start)
         match write_range(fs, reg.path.copy(), off, padded) {
             ok => {},
             err(e) => fail map_vfs("write base extent", e),
         }
         let b_hash = xxh64(new_base)
-        set_extent(mut reg.table, slot, 0, cursor, u32.wrap(new_base.len()), b_hash)
-        cursor += u32.wrap(units(new_base.len()))
-        reg.file_size = data_offset(cursor)
+        set_extent(mut reg.table, slot, 0, start, u32.wrap(new_base.len()), b_hash)
+        let end_off = off + u64(units(new_base.len()) * UNIT)
+        if end_off > reg.file_size { reg.file_size = end_off }
     }
 
     if let dbytes = new_delta {
+        let start = alloc_extent_unit(mut reserved, dbytes.len())
         let padded = pad_to_unit(dbytes)
-        let off = data_offset(cursor)
+        let off = data_offset(start)
         match write_range(fs, reg.path.copy(), off, padded) {
             ok => {},
             err(e) => fail map_vfs("write delta extent", e),
         }
         let d_hash = xxh64(dbytes)
-        set_extent(mut reg.table, slot, 1, cursor, u32.wrap(dbytes.len()), d_hash)
-        cursor += u32.wrap(units(dbytes.len()))
-        reg.file_size = data_offset(cursor)
+        set_extent(mut reg.table, slot, 1, start, u32.wrap(dbytes.len()), d_hash)
+        let end_off = off + u64(units(dbytes.len()) * UNIT)
+        if end_off > reg.file_size { reg.file_size = end_off }
     } else {
         set_extent(mut reg.table, slot, 1, 0, 0, 0)
     }
@@ -854,7 +1115,7 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
         }
     }
 
-    var cursor = tail_unit(reg.file_size)
+    var reserved = collect_reserved_extents(reg)
 
     if snapshot {
         // Snapshot replaces base directly; clear delta extent.
@@ -871,15 +1132,17 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
             err(why) => fail CnrError.Failed(false, "section snapshot encode failed: {why}"),
         }
         let comp_base = try encode_sec_base(normalized)
+        let start = alloc_extent_unit(mut reserved, comp_base.len())
         let padded = pad_to_unit(comp_base)
-        match write_range(fs, reg.path.copy(), data_offset(cursor), padded) {
+        let off = data_offset(start)
+        match write_range(fs, reg.path.copy(), off, padded) {
             ok => {},
             err(e) => fail map_vfs("write section base", e),
         }
-        set_extent(mut reg.table, slot, 0, cursor, u32.wrap(comp_base.len()), xxh64(comp_base))
+        set_extent(mut reg.table, slot, 0, start, u32.wrap(comp_base.len()), xxh64(comp_base))
         set_extent(mut reg.table, slot, 1, 0, 0, 0)
-        cursor += u32.wrap(units(comp_base.len()))
-        reg.file_size = data_offset(cursor)
+        let end_off = off + u64(units(comp_base.len()) * UNIT)
+        if end_off > reg.file_size { reg.file_size = end_off }
     } else {
         // Incremental section delta: keep existing base untouched while chain is small,
         // fold into a fresh base when chain gets long or exceeds 25% of base size.
@@ -912,25 +1175,29 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
                 err(why) => fail CnrError.Failed(false, "section fold encode failed: {why}"),
             }
             let comp_base = try encode_sec_base(folded)
+            let start = alloc_extent_unit(mut reserved, comp_base.len())
             let padded = pad_to_unit(comp_base)
-            match write_range(fs, reg.path.copy(), data_offset(cursor), padded) {
+            let off = data_offset(start)
+            match write_range(fs, reg.path.copy(), off, padded) {
                 ok => {},
                 err(e) => fail map_vfs("write folded section base", e),
             }
-            set_extent(mut reg.table, slot, 0, cursor, u32.wrap(comp_base.len()), xxh64(comp_base))
+            set_extent(mut reg.table, slot, 0, start, u32.wrap(comp_base.len()), xxh64(comp_base))
             set_extent(mut reg.table, slot, 1, 0, 0, 0)
-            cursor += u32.wrap(units(comp_base.len()))
-            reg.file_size = data_offset(cursor)
+            let end_off = off + u64(units(comp_base.len()) * UNIT)
+            if end_off > reg.file_size { reg.file_size = end_off }
         } else {
             // Fast path: write ONLY the tiny delta extent, leaving base untouched!
+            let start = alloc_extent_unit(mut reserved, candidate_delta.len())
             let padded = pad_to_unit(candidate_delta)
-            match write_range(fs, reg.path.copy(), data_offset(cursor), padded) {
+            let off = data_offset(start)
+            match write_range(fs, reg.path.copy(), off, padded) {
                 ok => {},
                 err(e) => fail map_vfs("write section delta", e),
             }
-            set_extent(mut reg.table, slot, 1, cursor, u32.wrap(candidate_delta.len()), xxh64(candidate_delta))
-            cursor += u32.wrap(units(candidate_delta.len()))
-            reg.file_size = data_offset(cursor)
+            set_extent(mut reg.table, slot, 1, start, u32.wrap(candidate_delta.len()), xxh64(candidate_delta))
+            let end_off = off + u64(units(candidate_delta.len()) * UNIT)
+            if end_off > reg.file_size { reg.file_size = end_off }
         }
     }
 
@@ -986,37 +1253,101 @@ pub fn vfs_delete_record(fs: dyn StoreFs, kind: StoreKind, cx: i32, cz: i32, bas
     return next_rev
 }
 
-/// Syncs every dirty `.cnr` file recorded in `dirty.log`, syncs the store directory,
-/// atomically updates `commit.sec` with `seq`, and clears `dirty.log`.
-pub fn vfs_flush(fs: dyn StoreFs, seq: u64) -> u64 ! CnrError {
-    var dirty_paths = Set<String>()
-    match fs.read(String("dirty.log")) {
-        ok(bytes) => {
-            var at = 0usize
-            while at + 12 <= bytes.len() {
-                let kb = u8.wrap(u32_le(bytes, at))
-                let rx = i32_le(bytes, at + 4)
-                let rz = i32_le(bytes, at + 8)
-                if let k = StoreKind.from_byte(kb) {
-                    dirty_paths.insert(region_rel_path(k, rx, rz))
-                }
-                at += 12
+/// Publishes every staged dirty region durably in strict power-cut order:
+/// 1. `sync(r.X.Z.cnr)` so all newly written payload extents are durable on disk FIRST.
+/// 2. Write sealed table into the inactive durable root slot (`1 - durable_slot`).
+/// 3. `sync(r.X.Z.cnr)` so the durable root flip is atomic and durable.
+/// 4. Register newly durable regions in `regions.idx` and remove `{path}.stage`.
+/// 5. Optionally compact fragmented regions within a per-flush budget.
+fn flush_dirty_regions(fs: dyn StoreFs, allow_compact: bool) ! CnrError {
+    let dirty = try read_dirty_entries(fs)
+    let epoch = try read_session_epoch(fs)
+    var compactions_done = 0usize
+
+    for item in dirty {
+        let kind = item.0
+        let rx = item.1
+        let rz = item.2
+        let path = region_rel_path(kind, rx, rz)
+        let dur = try load_durable_region(fs, kind, rx, rz)
+        let fsize = if let d = dur { d.file_size } else { u64(CNR3_HEADER_SIZE) }
+        let staged_opt = read_valid_stage(fs, path.copy(), rx, rz, fsize, epoch)
+        let staged = staged_opt else continue
+
+        let dur_existed = if let d = dur { d.existed } else { false }
+        let dur_slot = if let d = dur { d.slot } else { 1usize }
+        let dur_gen = if let d = dur { d.gen } else { 0u64 }
+
+        // Step 1: Make all payload extents durable BEFORE touching either durable root slot.
+        if dur != none {
+            match fs.sync(path.copy()) {
+                ok => {},
+                err(e) => fail map_vfs("sync region extents", e),
             }
-        },
-        err(VfsError.NotFound) => {},
-        err(e) => fail map_vfs("dirty.log read", e),
-    }
-    for path in dirty_paths {
+        } else {
+            // Tombstone-only brand-new region: materialize full 2-slot header first.
+            let zeros: List<u8> = [0; CNR3_SLOT_SIZE]
+            match write_range(fs, path.copy(), u64(CNR3_SLOT_SIZE), zeros) {
+                ok => {},
+                err(e) => fail map_vfs("init backup slot", e),
+            }
+            match fs.sync(path.copy()) {
+                ok => {},
+                err(e) => fail map_vfs("sync new region header", e),
+            }
+        }
+
+        // Step 2: Publish sealed root table into the inactive durable root slot.
+        var table = staged
+        let next_slot = if dur_existed { 1 - dur_slot } else { 0usize }
+        let next_gen = dur_gen + 1
+        set_u64_le(mut table, 16, next_gen)
+        seal(mut table)
+        match write_range(fs, path.copy(), u64(next_slot * CNR3_SLOT_SIZE), table.copy()) {
+            ok => {},
+            err(e) => fail map_vfs("write durable root slot", e),
+        }
+
+        // Step 3: Sync the durable root flip.
         match fs.sync(path.copy()) {
             ok => {},
+            err(e) => fail map_vfs("sync durable root slot", e),
+        }
+
+        // Step 4: Register brand-new durable region in manifest & remove `.stage`.
+        if not dur_existed {
+            try register_region_in_manifest(fs, kind, rx, rz)
+        }
+        match fs.remove(stage_rel_path(path.copy())) {
+            ok => {},
             err(VfsError.NotFound) => {},
-            err(e) => fail map_vfs("sync region", e),
+            err(e) => fail map_vfs("remove stage file", e),
+        }
+
+        // Step 5: Automatic budgeted compaction when dead space exceeds threshold.
+        if allow_compact and compactions_done < MAX_COMPACTIONS_PER_FLUSH {
+            let live_bytes = live_extent_bytes(table)
+            let data_bytes = if fsize > u64(CNR3_HEADER_SIZE) { fsize - u64(CNR3_HEADER_SIZE) } else { 0u64 }
+            if data_bytes >= COMPACT_MIN_DATA_BYTES and data_bytes >= live_bytes + COMPACT_MIN_RECLAIM_BYTES and data_bytes >= live_bytes * 2 {
+                _ = try vfs_compact_region(fs, kind, rx, rz)
+                compactions_done += 1
+            }
         }
     }
-    match fs.sync(String("")) {
-        ok => {},
-        err(e) => fail map_vfs("sync store dir", e),
+
+    if not dirty.is_empty() {
+        match fs.sync(String("")) {
+            ok => {},
+            err(e) => fail map_vfs("sync store dir", e),
+        }
     }
+}
+
+/// Durably commits every staged dirty region in strict payload-before-root order,
+/// optionally compacts heavily fragmented regions, atomically updates `commit.sec`
+/// with `seq`, and clears `dirty.log`.
+pub fn vfs_flush(fs: dyn StoreFs, seq: u64) -> u64 ! CnrError {
+    try flush_dirty_regions(fs, true)
     try write_commit_file(fs, seq)
     match fs.remove(String("dirty.log")) {
         ok => {},
@@ -1024,6 +1355,17 @@ pub fn vfs_flush(fs: dyn StoreFs, seq: u64) -> u64 ! CnrError {
         err(e) => fail map_vfs("remove dirty.log", e),
     }
     return seq
+}
+
+/// Clean shutdown (`Close` op): durably publishes any remaining staged dirty regions
+/// without advancing `commit.sec`.
+pub fn vfs_close(fs: dyn StoreFs) ! CnrError {
+    try flush_dirty_regions(fs, false)
+    match fs.remove(String("dirty.log")) {
+        ok => {},
+        err(VfsError.NotFound) => {},
+        err(e) => fail map_vfs("remove dirty.log", e),
+    }
 }
 
 /// Returns the 16 × `u64` presence bitmap for region `(rx, rz)` of `kind`.
@@ -1043,11 +1385,29 @@ pub fn vfs_presence(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) -> List<
 /// Lists sorted `(rx, rz)` region coordinates holding at least one live record of `kind`.
 pub fn vfs_scan(fs: dyn StoreFs, kind: StoreKind) -> List<(i32, i32)> ! CnrError {
     let mpath = manifest_rel_path(kind)
-    let candidates = match fs.read(mpath) {
+    var candidates = match fs.read(mpath) {
         ok(b) => try decode_manifest(b),
-        err(VfsError.NotFound) => return [],
+        err(VfsError.NotFound) => List<(i32, i32)>(),
         err(e) => fail map_vfs("manifest read", e),
     }
+    // Include any uncommitted dirty regions from the active session.
+    let dirty = try read_dirty_entries(fs)
+    for item in dirty {
+        if item.0.byte() != kind.byte() { continue }
+        var found = false
+        for pair in candidates {
+            if pair.0 == item.1 and pair.1 == item.2 {
+                found = true
+                break
+            }
+        }
+        if not found {
+            candidates.push((item.1, item.2))
+        }
+    }
+    candidates.sort_by(|a, b| {
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    })
     var active = List<(i32, i32)>()
     for pair in candidates {
         let bits = try vfs_presence(fs, kind, pair.0, pair.1)
@@ -1118,7 +1478,7 @@ pub fn vfs_compact_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) ->
         }
     }
 
-    set_u64_le(mut new_table, 16, reg.generation + 1)
+    set_u64_le(mut new_table, 16, reg.durable_gen + 1)
     seal(mut new_table)
     match write_range(fs, tmp.copy(), 0, new_table) {
         ok => {},
@@ -1132,6 +1492,10 @@ pub fn vfs_compact_region(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32) ->
         ok => {},
         err(e) => fail map_vfs("compact rename", e),
     }
+    if not reg.durable_existed {
+        try register_region_in_manifest(fs, kind, rx, rz)
+    }
+    try remove_ignore_missing(fs, stage_rel_path(reg.path.copy()))
     let new_size = data_offset(cursor)
     return if reg.file_size > new_size { reg.file_size - new_size } else { 0u64 }
 }

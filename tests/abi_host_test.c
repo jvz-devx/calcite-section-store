@@ -118,7 +118,7 @@ static int32_t mock_provider_claim(void* h, uint64_t ctx, uint32_t provider, con
 static int32_t mock_storage_claim(void* h, uint64_t ctx, const uint8_t* target, size_t len, uint32_t format, uint64_t* out) {
     (void)ctx;
     MockHost* m = (MockHost*)h;
-    assert(len == strlen("section_store") && memcmp(target, "section_store", len) == 0);
+    assert(len == strlen("section_store:cnr") && memcmp(target, "section_store:cnr", len) == 0);
     assert(format == 3u); /* .cnr v3 format version pin */
     m->next_claim++;
     m->claim_count++;
@@ -499,12 +499,13 @@ int main(int argc, char** argv) {
     uint64_t claim = 1;
     uint64_t ctx = 2;
 
-    /* 1. Wire-v1 Open negotiates SectionDeltas ([0, 1, 0, 0, 0]) and probes commit.sec. */
+    /* 1. Wire-v1 Open negotiates SectionDeltas ([0, 1, 0, 0, 0]), probes commit.sec, and bumps session.epoch. */
     uint8_t req[512];
     size_t len = build_open_req(req, "minecraft:overworld", 3u, state.active_store_handle);
     state.input = req; state.input_len = len;
     assert(p_call(ctx++, CALCITE_V1_CALL_KIND_PROVIDER, claim, (uint32_t)len) == CALCITE_V1_STATUS_OK);
-    assert(state.file_read_count == 1);
+    assert(state.file_read_count >= 1);
+    assert(state.file_replace_count >= 1);
     assert(state.output_len == 5 && state.output[0] == 0 && state.output[1] == 1);
 
     /* 2. Wire-v1 Read on empty store -> Absent ([1]), calling storage_current_handle (fn 248). */

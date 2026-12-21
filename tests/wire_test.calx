@@ -401,17 +401,36 @@ fn test_crash_torn_root_and_corrupt_extent() {
     let dir = fresh_dir("crash")
     let fs = LocalFs { root: dir.copy(), sync_enabled: true }
 
-    // Write rev 1 (gen 1 in slot 0) and rev 2 (gen 2 in slot 1).
+    // Open session 1, flush rev 1 (gen 1 in durable slot 0) and rev 2 (gen 2 in durable slot 1).
+    let world = make_rev(1)
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 7), true) == [0u8, 1, 0, 0, 0])
     let r1 = make_rev(60)
     let r2 = make_rev(61)
+    let r3 = make_rev(62)
     let p1: List<u8> = [10, 0, 0, 1, 0, 1, 97, 11, 0]
     let p2: List<u8> = [10, 0, 0, 1, 0, 1, 97, 22, 0]
+    let p3: List<u8> = [10, 0, 0, 1, 0, 1, 97, 33, 0]
     assert_accepted(handle_wire_request(fs, enc_save(1, 1, 1, 1, none, r1, p1.copy()), true), r1)
+    _ = handle_wire_request(fs, enc_flush(1), true)
     assert_accepted(handle_wire_request(fs, enc_save(1, 1, 1, 2, some(r1), r2, p2.copy()), true), r2)
     _ = handle_wire_request(fs, enc_flush(2), true)
 
-    // 1. Simulate torn write to active slot 1 (offset CNR3_SLOT_SIZE): reader must cleanly
-    // fall back to intact slot 0 (rev 1, p1)!
+    // 0. Crash before Flush on its own region (1, 0): save r1+flush, save r2+flush,
+    // then save uncommitted r3 without flush and simulate restart via Open.
+    // Durable slot 1 (r2) must remain intact and stale .stage must be discarded!
+    assert_accepted(handle_wire_request(fs, enc_save(1, 33, 1, 10, none, r1, p1.copy()), true), r1)
+    _ = handle_wire_request(fs, enc_flush(10), true)
+    assert_accepted(handle_wire_request(fs, enc_save(1, 33, 1, 11, some(r1), r2, p2.copy()), true), r2)
+    _ = handle_wire_request(fs, enc_flush(11), true)
+    assert_accepted(handle_wire_request(fs, enc_save(1, 33, 1, 12, some(r2), r3, p3.copy()), true), r3)
+    let pre_crash = handle_wire_request(fs, enc_read(1, 33, 1), true)
+    assert(pre_crash[0] == 0 and pre_crash[1..17] == r3[..] and pre_crash[21..] == p3)
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 8), true) == [0u8, 1, 0, 0, 0])
+    let after_crash = handle_wire_request(fs, enc_read(1, 33, 1), true)
+    assert(after_crash[0] == 0 and after_crash[1..17] == r2[..] and after_crash[21..] == p2)
+
+    // 1. Simulate torn write to active slot 1 (offset CNR3_SLOT_SIZE) on region (0, 0) right
+    // after Flush 2: reader must cleanly fall back to intact durable slot 0 (rev 1, p1)!
     let rpath = "{dir}/{region_rel_path(StoreKind.Entities, 0, 0)}"
     let f = open(rpath.copy())!
     f.write_parts([(u64(CNR3_SLOT_SIZE) + 128, [0xFFu8; 64])], true)!
@@ -436,12 +455,88 @@ fn test_crash_torn_root_and_corrupt_extent() {
     assert(bad_open.len() >= 5 and bad_open[0] == 2)
 
     remove_dir_all(dir)!
-    println("wire_test: torn root fallback + corrupt extent + corrupt commit.sec OK")
+    println("wire_test: torn root fallback + uncommitted crash recovery + corrupt extent + corrupt commit.sec OK")
+}
+
+fn test_cow_hole_reuse_and_auto_compaction() {
+    let dir = fresh_dir("reuse")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+    let world = make_rev(2)
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 1), true) == [0u8, 1, 0, 0, 0])
+
+    // 1. Save & flush 25 generations of the same 8 KiB chunk: COW first-fit must reuse freed holes
+    // so file size stays bounded (<= 2x one record + header) instead of growing linearly 25x!
+    var prev: Rev16? = none
+    var size_after_2 = 0u64
+    var size_after_25 = 0u64
+    let rpath = region_rel_path(StoreKind.Entities, 0, 0)
+    for g in 1u64..26 {
+        let rev = wire_section_revision(g)
+        var payload = List<u8>()
+        payload.reserve(8192)
+        for j in 0usize..8192 {
+            // Incompressible-ish bytes so compressed extent stays ~4-8 KiB across generations
+            payload.push(u8.wrap((j * 131 + usize.wrap(g) * 17 + (j >> 5)) & 0xFF))
+        }
+        assert_accepted(handle_wire_request(fs, enc_save(1, 0, 0, g, prev, rev, payload.copy()), true), rev)
+        let fl = handle_wire_request(fs, enc_flush(g), true)
+        assert(fl.len() == 9 and fl[0] == 0 and u64_le(fl, 1) == g)
+        let got = handle_wire_request(fs, enc_read(1, 0, 0), true)
+        assert(got[0] == 0 and got[1..17] == rev[..] and got[21..] == payload)
+        prev = some(rev)
+        if g == 2 { size_after_2 = fs.size(rpath.copy())! }
+        if g == 25 { size_after_25 = fs.size(rpath.copy())! }
+    }
+    assert(size_after_25 <= size_after_2 + 4096)
+
+    // 2. Auto-compaction in Flush: populate 24 chunks (~96 KiB of incompressible data), then delete 23
+    // of them and Flush; auto-compaction must automatically shrink the region file!
+    var prng: u64 = 0xCAFEBABE12345678u64
+    var seq = 100u64
+    var revs = List<Rev16>()
+    for idx in 1i32..25 {
+        seq += 1
+        let rev = wire_section_revision(seq)
+        var payload = List<u8>()
+        payload.reserve(4096)
+        for _ in 0usize..512 {
+            prng ^= prng << 13
+            prng ^= prng >> 7
+            prng ^= prng << 17
+            put_u64_le(mut payload, prng)
+        }
+        assert_accepted(handle_wire_request(fs, enc_save(1, idx, 0, seq, none, rev, payload), true), rev)
+        revs.push(rev)
+    }
+    _ = handle_wire_request(fs, enc_flush(seq), true)
+    let peak_size = fs.size(rpath.copy())!
+    assert(peak_size >= u64(CNR3_HEADER_SIZE) + 65536)
+
+    // Delete chunks 2..24 (leaving 0 and 1 live).
+    for idx in 2i32..25 {
+        seq += 1
+        let old_rev = revs[usize.wrap(idx - 1)]
+        let del_rev = wire_section_revision(seq)
+        assert_accepted(handle_wire_request(fs, enc_delete(1, idx, 0, seq, some(old_rev), del_rev), true), del_rev)
+    }
+    _ = handle_wire_request(fs, enc_flush(seq), true)
+    let shrunk_size = fs.size(rpath.copy())!
+    assert(shrunk_size < peak_size / 2 + u64(CNR3_HEADER_SIZE))
+
+    // Verify surviving records and tombstones after auto-compaction.
+    let kept = handle_wire_request(fs, enc_read(1, 1, 0), true)
+    assert(kept[0] == 0 and kept[1..17] == revs[0][..] and usize(u32_le(kept, 17)) == 4096)
+    let tomb = handle_wire_request(fs, enc_read(1, 2, 0), true)
+    assert(tomb.len() == 21 and tomb[0] == 0 and u32_le(tomb, 17) == 0)
+
+    remove_dir_all(dir)!
+    println("wire_test: COW hole reuse (gen2={size_after_2}B, gen25={size_after_25}B) + auto-compaction ({peak_size}B -> {shrunk_size}B) OK")
 }
 
 fn main() {
     test_open_whole_nbt_tombstones_scan_and_compaction()
     test_section_deltas_and_folding()
     test_crash_torn_root_and_corrupt_extent()
+    test_cow_hole_reuse_and_auto_compaction()
     println("ALL wire_test checks PASSED")
 }

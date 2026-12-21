@@ -11,6 +11,7 @@ import src.cnr_vfs.{
     Rev16,
     StoreKind,
     verify_commit_file,
+    vfs_close,
     vfs_delete_record,
     vfs_flush,
     vfs_presence,
@@ -182,7 +183,10 @@ pub fn handle_wire_request(fs: dyn StoreFs, input: List<u8>, negotiate_sections:
         if input.len() != 8 {
             return reply_failed(false, String("malformed Close request"))
         }
-        return reply_ok()
+        return match vfs_close(fs) {
+            ok => reply_ok(),
+            err(e) => encode_error(e),
+        }
     }
 
     if op == OP_READ {

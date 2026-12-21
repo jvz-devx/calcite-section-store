@@ -21,13 +21,11 @@ import std.registration
 import src.cnr_vfs.{CNR_FORMAT_VERSION}
 import src.host_vfs.{HostFs}
 import src.wire.{
-    OP_CLOSE,
     OP_OPEN,
     WIRE_VERSION,
     handle_wire_request,
     open_request_handle,
-    reply_failed,
-    reply_ok
+    reply_failed
 }
 
 const DEFAULT_CONFIG: str = "# calcite-section-store configuration\n# Format v3: positional I/O + format-3 section deltas\nnegotiate_sections = true\n"
@@ -41,9 +39,9 @@ fn write_reply(ctx: u64, reply: List<u8>) -> i32 {
 fn on_load(ctx: u64) -> i32 {
     _ = abi.config_write_default(ctx, String(DEFAULT_CONFIG))
     var handle = 0u64
-    let status = abi.storage_claim(ctx, String("section_store"), CNR_FORMAT_VERSION, mut handle)
+    let status = abi.storage_claim(ctx, String("section_store:cnr"), CNR_FORMAT_VERSION, mut handle)
     if status < 0 {
-        _ = abi.log(ctx, LOG_LEVEL_WARN, "section_store: storage_claim(\"section_store\", {CNR_FORMAT_VERSION}) returned {status}")
+        _ = abi.log(ctx, LOG_LEVEL_WARN, "section_store: storage_claim(\"section_store:cnr\", {CNR_FORMAT_VERSION}) returned {status}")
         return status
     }
     _ = registration.set(0u32, i64.wrap(handle))
@@ -85,14 +83,8 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         return write_reply(ctx, reply)
     }
 
-    if op == OP_CLOSE {
-        if input.len() != 8 {
-            return write_reply(ctx, reply_failed(false, String("malformed Close request")))
-        }
-        return write_reply(ctx, reply_ok())
-    }
-
-    // Non-Open, non-Close wire-v1 calls retrieve the live store handle via
+    // All non-Open wire-v1 calls (Read, Save, Delete, Flush, Presence, Scan,
+    // ReadSections, SaveSections, Close) retrieve the live store handle via
     // `storage_current_handle` (ABI fn 248, API 1.7 / PR #1409) without any
     // cross-call mutable state or `unsafe` code.
     var handle = 0u64

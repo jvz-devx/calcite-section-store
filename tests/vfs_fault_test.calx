@@ -1,0 +1,635 @@
+/// Power-cut, write-reordering, and torn-write fault-injection campaign directly
+/// targeting the safe-only `src.cnr_vfs` / `src.wire` engine (`StoreFs`).
+///
+/// Models POSIX + Calcite `StorageFiles` crash semantics accurately:
+/// - `write_at` enters an unsynced pending queue per file; on power cut, pending
+///   writes may be dropped, arbitrarily reordered, or torn mid-write.
+/// - `sync(name)` flushes a file's pending writes into durable storage.
+/// - `replace`, `rename`, and `remove` are atomic & synced (matching `storage_files.calx`).
+///
+/// Run with `CALX_LEAKS=1 calx tests/vfs_fault_test.calx`.
+module tests.vfs_fault_test
+
+import std.bytes.{put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import src.cnr_vfs.{CNR_FORMAT_VERSION, Rev16}
+import src.section_delta.{SectionEntry, SectionState, read_section_state, wire_section_revision}
+import src.vfs.{MAX_TRANSFER, StoreFs, VfsError}
+import src.wire.{
+    OP_DELETE,
+    OP_FLUSH,
+    OP_OPEN,
+    OP_PRESENCE,
+    OP_READ,
+    OP_READ_SECTIONS,
+    OP_SAVE,
+    OP_SAVE_SECTIONS,
+    OP_SCAN,
+    WIRE_VERSION,
+    handle_wire_request
+}
+
+struct PendingWrite {
+    offset: u64
+    data: List<u8>
+}
+
+struct CrashState {
+    durable: Map<String, List<u8>>
+    pending: Map<String, List<PendingWrite>>
+    crash_points: List<(Map<String, List<u8>>, Map<String, List<PendingWrite>>)>
+    record_points: bool
+    write_count: u64
+    sync_count: u64
+}
+
+fn clone_files(src: Map<String, List<u8>>) -> Map<String, List<u8>> {
+    var out = Map<String, List<u8>>()
+    for (k, v) in src {
+        out.insert(k.copy(), v.copy())
+    }
+    return out
+}
+
+fn clone_pending(src: Map<String, List<PendingWrite>>) -> Map<String, List<PendingWrite>> {
+    var out = Map<String, List<PendingWrite>>()
+    for (k, list) in src {
+        var cp = List<PendingWrite>()
+        for w in list {
+            cp.push(PendingWrite { offset: w.offset, data: w.data.copy() })
+        }
+        out.insert(k.copy(), cp)
+    }
+    return out
+}
+
+fn apply_write(buf: mut List<u8>, off: u64, data: List<u8>) {
+    let start = usize.wrap(off)
+    let end = start + data.len()
+    while buf.len() < end {
+        buf.push(0)
+    }
+    for i in 0usize..data.len() {
+        buf[start + i] = data[i]
+    }
+}
+
+fn materialize_file(durable: Map<String, List<u8>>, pending: Map<String, List<PendingWrite>>, name: String) -> List<u8>? {
+    let has_base = durable.contains(name.copy())
+    let has_pend = pending.contains(name.copy())
+    if not has_base and not has_pend {
+        return none
+    }
+    var buf = List<u8>()
+    if let b = durable.find(name.copy()) {
+        buf = b.copy()
+    }
+    if let ops = pending.find(name) {
+        for w in ops {
+            apply_write(mut buf, w.offset, w.data)
+        }
+    }
+    return some(buf)
+}
+
+/// Interior-mutable handle to `CrashState` via `Shared<Receiver<CrashState>>`
+/// so `FaultFs` implements `StoreFs` (value `self`) in pure safe Calx.
+struct FaultFs {
+    cell: Shared<Receiver<CrashState>>
+}
+
+impl FaultFs {
+    fn from_state(st: own CrashState) -> FaultFs {
+        let cell = Shared(Receiver<CrashState>())
+        var tx = cell.value.sender()
+        tx.send(st)
+        return FaultFs { cell: cell }
+    }
+
+    fn new(record_points: bool) -> FaultFs {
+        return FaultFs.from_state(CrashState {
+            durable: Map<String, List<u8>>(),
+            pending: Map<String, List<PendingWrite>>(),
+            crash_points: List<(Map<String, List<u8>>, Map<String, List<PendingWrite>>)>(),
+            record_points: record_points,
+            write_count: 0,
+            sync_count: 0,
+        })
+    }
+
+    fn from_durable(files: own Map<String, List<u8>>) -> FaultFs {
+        return FaultFs.from_state(CrashState {
+            durable: files,
+            pending: Map<String, List<PendingWrite>>(),
+            crash_points: List<(Map<String, List<u8>>, Map<String, List<PendingWrite>>)>(),
+            record_points: false,
+            write_count: 0,
+            sync_count: 0,
+        })
+    }
+
+    fn take(self) -> CrashState {
+        var rx = self.cell.value.share()
+        return rx.next()!
+    }
+
+    fn put(self, st: own CrashState) {
+        var tx = self.cell.value.sender()
+        tx.send(st)
+    }
+}
+
+impl StoreFs for FaultFs {
+    fn read(self, name: String) -> List<u8> ! VfsError {
+        let s = self.take()
+        let res = materialize_file(s.durable, s.pending, name)
+        self.put(s)
+        let data = res else fail VfsError.NotFound
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        return data
+    }
+
+    fn replace(self, name: String, data: List<u8>) ! VfsError {
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        var s = self.take()
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
+        _ = s.pending.remove(name.copy())
+        s.durable.insert(name.copy(), data.copy())
+        s.sync_count += 1
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
+        self.put(s)
+    }
+
+    fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+        if len > MAX_TRANSFER { fail VfsError.Budget }
+        let s = self.take()
+        let res = materialize_file(s.durable, s.pending, name)
+        self.put(s)
+        let data = res else fail VfsError.NotFound
+        let off = usize.wrap(offset)
+        if off >= data.len() { return List<u8>() }
+        let avail = data.len() - off
+        let take = if avail < len { avail } else { len }
+        return data[off..off + take].copy()
+    }
+
+    fn write_at(self, name: String, offset: u64, data: List<u8>) ! VfsError {
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        var s = self.take()
+        var ops = if let existing = s.pending.remove(name.copy()) { existing } else { List<PendingWrite>() }
+        ops.push(PendingWrite { offset: offset, data: data.copy() })
+        s.pending.insert(name.copy(), ops)
+        s.write_count += 1
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
+        self.put(s)
+    }
+
+    fn size(self, name: String) -> u64 ! VfsError {
+        let s = self.take()
+        let res = materialize_file(s.durable, s.pending, name)
+        self.put(s)
+        let data = res else fail VfsError.NotFound
+        return u64(data.len())
+    }
+
+    fn rename(self, from: String, to: String) ! VfsError {
+        var s = self.take()
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
+        let res = materialize_file(s.durable, s.pending, from.copy())
+        let data = match res {
+            some(d) => d,
+            none => {
+                self.put(s)
+                fail VfsError.NotFound
+            },
+        }
+        _ = s.durable.remove(from.copy())
+        _ = s.pending.remove(from)
+        _ = s.pending.remove(to.copy())
+        s.durable.insert(to.copy(), data)
+        s.sync_count += 1
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
+        self.put(s)
+    }
+
+    fn remove(self, name: String) ! VfsError {
+        var s = self.take()
+        let existed = s.durable.contains(name.copy()) or s.pending.contains(name.copy())
+        if not existed {
+            self.put(s)
+            fail VfsError.NotFound
+        }
+        _ = s.durable.remove(name.copy())
+        _ = s.pending.remove(name)
+        s.sync_count += 1
+        self.put(s)
+    }
+
+    fn sync(self, name: String) ! VfsError {
+        var s = self.take()
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
+        if not name.is_empty() {
+            if let ops = s.pending.remove(name.copy()) {
+                var buf = if let b = s.durable.remove(name.copy()) { b } else { List<u8>() }
+                for w in ops {
+                    apply_write(mut buf, w.offset, w.data)
+                }
+                s.durable.insert(name.copy(), buf)
+            }
+        }
+        s.sync_count += 1
+        self.put(s)
+    }
+}
+
+fn next_rand(rng: mut u64) -> u64 {
+    rng ^= rng << 13
+    rng ^= rng >> 7
+    rng ^= rng << 17
+    return rng
+}
+
+/// Synthesizes a crashed disk image from `(durable, pending)` under mode:
+/// - mode 0: drop all unsynced writes (clean power cut to durable state)
+/// - mode 1: arbitrary write reordering (persist random subset of unsynced ops, out of order!)
+/// - mode 2: torn mid-write cut (truncate random unsynced op mid-buffer, including torn root slots!)
+/// - mode 3: zero-filled extension (extend file size without payload bytes landing)
+fn build_crash_image(
+    durable: Map<String, List<u8>>,
+    pending: Map<String, List<PendingWrite>>,
+    mode: u64,
+    rng: mut u64
+) -> Map<String, List<u8>> {
+    var img = clone_files(durable)
+    if mode == 0 {
+        return img
+    }
+    for (name, ops) in pending {
+        var buf = if let b = img.remove(name.copy()) { b } else { List<u8>() }
+        var touched = false
+        for i in 0usize..ops.len() {
+            let w = ops[i].copy()
+            let r = next_rand(mut rng)
+            if mode == 1 {
+                if (r & 1u64) == 1u64 {
+                    apply_write(mut buf, w.offset, w.data)
+                    touched = true
+                }
+            } else if mode == 2 {
+                if i + 1 == ops.len() and w.data.len() > 2 {
+                    let cut = 1usize + usize.wrap(r % u64(w.data.len() - 1))
+                    apply_write(mut buf, w.offset, w.data[..cut].copy())
+                    touched = true
+                } else if (r & 1u64) == 1u64 {
+                    apply_write(mut buf, w.offset, w.data)
+                    touched = true
+                }
+            } else {
+                let end = usize.wrap(w.offset) + w.data.len()
+                while buf.len() < end {
+                    buf.push(0)
+                }
+                touched = true
+            }
+        }
+        if touched or durable.contains(name.copy()) {
+            img.insert(name.copy(), buf)
+        }
+    }
+    return img
+}
+
+fn put_blob(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+fn put_rev(out: mut List<u8>, rev: Rev16) {
+    for b in rev { out.push(b) }
+}
+
+fn enc_open(handle: u64) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_OPEN)
+    put_rev(mut out, wire_section_revision(1))
+    put_blob(mut out, String("minecraft:overworld").to_bytes())
+    put_u32_le(mut out, CNR_FORMAT_VERSION)
+    put_u64_le(mut out, handle)
+    return out
+}
+
+fn enc_read(kind: u8, cx: i32, cz: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_READ)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    return out
+}
+
+fn enc_read_sections(cx: i32, cz: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_READ_SECTIONS)
+    out.push(0)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    return out
+}
+
+fn enc_save(kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, payload: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SAVE)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base { out.push(1); put_rev(mut out, b) } else { out.push(0) }
+    put_rev(mut out, next)
+    put_blob(mut out, payload)
+    return out
+}
+
+fn enc_delete(kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_DELETE)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base { out.push(1); put_rev(mut out, b) } else { out.push(0) }
+    put_rev(mut out, next)
+    return out
+}
+
+fn enc_save_sections(cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, snapshot: bool, payload: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SAVE_SECTIONS)
+    out.push(0)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base { out.push(1); put_rev(mut out, b) } else { out.push(0) }
+    put_rev(mut out, next)
+    out.push(if snapshot { 1u8 } else { 0u8 })
+    put_blob(mut out, payload)
+    return out
+}
+
+fn enc_flush(seq: u64) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_FLUSH)
+    put_u64_le(mut out, seq)
+    return out
+}
+
+fn enc_scan(kind: u8) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SCAN)
+    out.push(kind)
+    return out
+}
+
+fn enc_presence(kind: u8, rx: i32, rz: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_PRESENCE)
+    out.push(kind)
+    put_i32_le(mut out, rx)
+    put_i32_le(mut out, rz)
+    return out
+}
+
+fn make_entity_payload(seed: u64, size: usize) -> List<u8> {
+    var x = seed | 1u64
+    var out = List<u8>()
+    out.reserve(size)
+    while out.len() < size {
+        x = next_rand(mut x)
+        out.push(u8.wrap(x & 0xFF))
+    }
+    return out
+}
+
+fn run_power_cut_campaign() {
+    let fs = FaultFs.new(true)
+    assert(handle_wire_request(fs, enc_open(1), true) == [0u8, 1, 0, 0, 0])
+
+    var valid_chunks = Map<i32, Map<u64, SectionState>>()
+    var valid_entities = Map<i32, Map<u64, List<u8>>>()
+    var cur_chunk_rev = Map<i32, u64>()
+    var cur_chunk_state = Map<i32, SectionState>()
+    var cur_ent_rev = Map<i32, u64>()
+    var durable_chunk_rev = Map<i32, u64>()
+    var durable_ent_rev = Map<i32, u64>()
+
+    for cx in 0i32..6 {
+        valid_chunks.insert(cx, Map<u64, SectionState>())
+        valid_entities.insert(cx, Map<u64, List<u8>>())
+    }
+
+    var seq = 0u64
+    var rng = 0x9E3779B97F4A7C15u64
+    var total_crash_images = 0usize
+
+    for round in 0usize..12 {
+        var st0 = fs.take()
+        st0.crash_points.clear()
+        fs.put(st0)
+
+        for step in 0usize..5 {
+            let cx = i32.wrap(next_rand(mut rng) % 6u64)
+            seq += 1
+            if (step & 1usize) == 0 {
+                if let prev_r = cur_chunk_rev.get(cx) {
+                    var st = cur_chunk_state[cx].copy()
+                    let sec_slot = u32.wrap(next_rand(mut rng) % 4u64)
+                    let sec_data = make_entity_payload(seq * 97 + u64.wrap(cx), 512)
+                    let entry = SectionEntry {
+                        base: prev_r,
+                        revision: seq,
+                        snapshot: false,
+                        sections: [(sec_slot, some(sec_data))],
+                        metadata: [(String("Round"), some([u8.wrap(round)]))],
+                    }
+                    let enc = entry.encode()!
+                    let reply = handle_wire_request(
+                        fs,
+                        enc_save_sections(cx, 0, seq, some(wire_section_revision(prev_r)), wire_section_revision(seq), false, enc),
+                        true
+                    )
+                    assert(reply.len() == 17 and reply[0] == 0)
+                    _ = st.apply(entry)!
+                    cur_chunk_rev.insert(cx, seq)
+                    cur_chunk_state.insert(cx, st.copy())
+                    var m = valid_chunks.remove(cx)!
+                    m.insert(seq, st)
+                    valid_chunks.insert(cx, m)
+                } else {
+                    var st = SectionState { revision: seq }
+                    for y in 0u32..4 {
+                        st.sections.insert(y, make_entity_payload(seq * 31 + u64(y), 512))
+                    }
+                    let snap = st.encode_snapshot()!
+                    let reply = handle_wire_request(
+                        fs,
+                        enc_save_sections(cx, 0, seq, none, wire_section_revision(seq), true, snap),
+                        true
+                    )
+                    assert(reply.len() == 17 and reply[0] == 0)
+                    cur_chunk_rev.insert(cx, seq)
+                    cur_chunk_state.insert(cx, st.copy())
+                    var m = valid_chunks.remove(cx)!
+                    m.insert(seq, st)
+                    valid_chunks.insert(cx, m)
+                }
+            } else {
+                let prev_opt: u64? = cur_ent_rev.get(cx)
+                let do_del = prev_opt != none and ((next_rand(mut rng) % 3u64) == 0u64)
+                if do_del {
+                    let prev_r = prev_opt!
+                    let reply = handle_wire_request(
+                        fs,
+                        enc_delete(1, cx, 0, seq, some(wire_section_revision(prev_r)), wire_section_revision(seq)),
+                        true
+                    )
+                    assert(reply.len() == 17 and reply[0] == 0)
+                    cur_ent_rev.insert(cx, seq)
+                    var m = valid_entities.remove(cx)!
+                    m.insert(seq, List<u8>())
+                    valid_entities.insert(cx, m)
+                } else {
+                    let payload = make_entity_payload(seq * 53 + u64.wrap(cx), 256 + usize.wrap(next_rand(mut rng) % 1024u64))
+                    let base_rev: Rev16? = if let pr = prev_opt { some(wire_section_revision(pr)) } else { none }
+                    let reply = handle_wire_request(
+                        fs,
+                        enc_save(1, cx, 0, seq, base_rev, wire_section_revision(seq), payload.copy()),
+                        true
+                    )
+                    assert(reply.len() == 17 and reply[0] == 0)
+                    cur_ent_rev.insert(cx, seq)
+                    var m = valid_entities.remove(cx)!
+                    m.insert(seq, payload)
+                    valid_entities.insert(cx, m)
+                }
+            }
+        }
+
+        let fl = handle_wire_request(fs, enc_flush(seq), true)
+        assert(fl.len() == 9 and fl[0] == 0 and u64_le(fl, 1) == seq)
+
+        var points = List<(Map<String, List<u8>>, Map<String, List<PendingWrite>>)>()
+        var st1 = fs.take()
+        for pt in st1.crash_points {
+            points.push((clone_files(pt.0), clone_pending(pt.1)))
+        }
+        st1.crash_points.clear()
+        fs.put(st1)
+
+        for pt in points {
+            for mode in 0u64..4 {
+                let img = build_crash_image(pt.0, pt.1, mode, mut rng)
+                let crash_fs = FaultFs.from_durable(img)
+                total_crash_images += 1
+
+                let ro = handle_wire_request(crash_fs, enc_open(100 + u64(total_crash_images)), true)
+                assert(ro == [0u8, 1, 0, 0, 0])
+
+                let sc0 = handle_wire_request(crash_fs, enc_scan(0), true)
+                assert(sc0.len() >= 5 and sc0[0] == 0)
+                let sc1 = handle_wire_request(crash_fs, enc_scan(1), true)
+                assert(sc1.len() >= 5 and sc1[0] == 0)
+                let pr0 = handle_wire_request(crash_fs, enc_presence(0, 0, 0), true)
+                assert(pr0.len() == 129 and pr0[0] == 0)
+                let pr1 = handle_wire_request(crash_fs, enc_presence(1, 0, 0), true)
+                assert(pr1.len() == 129 and pr1[0] == 0)
+
+                for cx in 0i32..6 {
+                    let rr = handle_wire_request(crash_fs, enc_read_sections(cx, 0), true)
+                    if rr.len() == 1 and rr[0] == 1 {
+                        assert(not durable_chunk_rev.contains(cx))
+                    } else {
+                        assert(rr.len() >= 21 and rr[0] == 0)
+                        let got_rev_num = u64_le(rr, 1)
+                        if let min_dur = durable_chunk_rev.get(cx) {
+                            assert(got_rev_num >= min_dur)
+                        }
+                        let snap = read_section_state(rr[21..].copy())!
+                        let expected_st = valid_chunks[cx][got_rev_num].copy()
+                        assert(snap == expected_st)
+                        let slot = usize.wrap(cx)
+                        assert((u64_le(pr0, 1 + (slot >> 6) * 8) & (1u64 << (slot & 63))) != 0)
+                    }
+
+                    let re = handle_wire_request(crash_fs, enc_read(1, cx, 0), true)
+                    if re.len() == 1 and re[0] == 1 {
+                        assert(not durable_ent_rev.contains(cx))
+                    } else {
+                        assert(re.len() >= 21 and re[0] == 0)
+                        let got_rev_num = u64_le(re, 1)
+                        if let min_dur = durable_ent_rev.get(cx) {
+                            assert(got_rev_num >= min_dur)
+                        }
+                        let expected_bytes = valid_entities[cx][got_rev_num].copy()
+                        assert(usize(u32_le(re, 17)) == expected_bytes.len())
+                        assert(re[21..] == expected_bytes)
+                    }
+                }
+            }
+        }
+
+        for cx in 0i32..6 {
+            if let r = cur_chunk_rev.get(cx) { durable_chunk_rev.insert(cx, r) }
+            if let r = cur_ent_rev.get(cx) { durable_ent_rev.insert(cx, r) }
+        }
+    }
+
+    // Verify clean recovery + continued writes after power cut!
+    let final_st = fs.take()
+    let writes = final_st.write_count
+    let syncs = final_st.sync_count
+    let img = clone_files(final_st.durable)
+    fs.put(final_st)
+
+    let rec_fs = FaultFs.from_durable(img)
+    assert(handle_wire_request(rec_fs, enc_open(999), true) == [0u8, 1, 0, 0, 0])
+    seq += 1
+    let prev_r: u64? = durable_ent_rev.get(0)
+    let base_rev: Rev16? = if let pr = prev_r { some(wire_section_revision(pr)) } else { none }
+    let post_payload = make_entity_payload(777, 300)
+    let r_save = handle_wire_request(
+        rec_fs,
+        enc_save(1, 0, 0, seq, base_rev, wire_section_revision(seq), post_payload.copy()),
+        true
+    )
+    assert(r_save.len() == 17 and r_save[0] == 0)
+    let r_fl = handle_wire_request(rec_fs, enc_flush(seq), true)
+    assert(r_fl.len() == 9 and r_fl[0] == 0 and u64_le(r_fl, 1) == seq)
+    let r_rd = handle_wire_request(rec_fs, enc_read(1, 0, 0), true)
+    assert(r_rd[0] == 0 and r_rd[21..] == post_payload)
+
+    println("vfs_fault_test: {total_crash_images} power-cut/reorder/torn-write crash images verified (0 corrupt, 0 lost, 0 torn; {writes} writes, {syncs} syncs)")
+}
+
+fn main() {
+    run_power_cut_campaign()
+    println("ALL vfs_fault_test checks PASSED")
+}
