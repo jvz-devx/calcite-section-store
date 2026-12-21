@@ -1,0 +1,182 @@
+/// Local `std.fs` implementation of `StoreFs` mirroring Calcite's `StorageFiles`
+/// (`src/plugin/storage_files.calx`) for standalone unit/crash tests and CLI tools.
+/// Never imported by `section_store.calx`. Zero `unsafe`.
+module src.local_vfs
+
+import std.fs.{FsError, Kind, create_new, kind, make_dir_all, metadata, open, read_part, remove_file, rename_synced, write_parts}
+import std.path.{join, parent_dir}
+import std.random.{Random}
+import src.vfs.{MAX_TRANSFER, StoreFs, VfsError}
+
+pub struct LocalFs {
+    pub root: String
+    pub sync_enabled: bool = true
+}
+
+fn map_fs(e: FsError) -> VfsError {
+    return match e {
+        FsError.NotFound => VfsError.NotFound,
+        _ => VfsError.Io("{e}"),
+    }
+}
+
+fn valid_rel(name: String) -> bool {
+    if name.is_empty() { return false }
+    if name.byte_at(0) == 47 or name.byte_at(0) == 92 { return false }
+    for part in name.split("/") {
+        if part.is_empty() or part == "." or part == ".." { return false }
+        for b in part.to_bytes() {
+            if b == 0 or b == 92 { return false }
+        }
+    }
+    return true
+}
+
+fn resolve(root: String, name: String) -> String ! VfsError {
+    if not valid_rel(name) { fail VfsError.BadArg }
+    return join(root, name)
+}
+
+fn check_regular(path: String, required: bool) ! VfsError {
+    match kind(path) {
+        ok(some(Kind.File)) => {},
+        ok(none) => if required { fail VfsError.NotFound },
+        ok(_) => fail VfsError.BadArg,
+        err(e) => fail map_fs(e),
+    }
+}
+
+fn temp_sibling(folder: String) -> String {
+    var rng = Random.system()
+    let a = rng.next_u64()
+    let b = rng.next_u64()
+    return join(folder, ".calcite-storage-{a}-{b}.tmp")
+}
+
+fn write_temp(path: String, data: List<u8>, sync_file: bool) ! FsError {
+    let f = try create_new(path, 0o600)
+    if let err(e) = f.write_parts([(0u64, data.copy())], sync_file) {
+        if let err(_) = f.close() {}
+        if let err(_) = remove_file(path) {}
+        fail e
+    }
+    if let err(e) = f.close() {
+        if let err(_) = remove_file(path) {}
+        fail e
+    }
+}
+
+impl StoreFs for LocalFs {
+    fn read(self, name: String) -> List<u8> ! VfsError {
+        let path = try resolve(self.root, name)
+        try check_regular(path, true)
+        match read_part(path, 0, MAX_TRANSFER + 1) {
+            ok(bytes) => {
+                if bytes.len() > MAX_TRANSFER { fail VfsError.Budget }
+                return bytes
+            },
+            err(e) => fail map_fs(e),
+        }
+    }
+
+    fn replace(self, name: String, data: List<u8>) ! VfsError {
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        let path = try resolve(self.root, name)
+        try check_regular(path, false)
+        let parent = parent_dir(path) ?? self.root.copy()
+        if let err(e) = make_dir_all(parent) { fail map_fs(e) }
+        let tmp = temp_sibling(parent)
+        if let err(e) = write_temp(tmp, data, self.sync_enabled) { fail map_fs(e) }
+        if let err(e) = rename_synced(tmp, path) {
+            if let err(_) = remove_file(tmp) {}
+            fail map_fs(e)
+        }
+    }
+
+    fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+        if len > MAX_TRANSFER { fail VfsError.Budget }
+        let limit = u64.wrap(i64.MAX)
+        if offset > limit or u64(len) > limit - offset { fail VfsError.BadArg }
+        let path = try resolve(self.root, name)
+        try check_regular(path, true)
+        return match read_part(path, offset, len) {
+            ok(bytes) => bytes,
+            err(e) => fail map_fs(e),
+        }
+    }
+
+    fn write_at(self, name: String, offset: u64, data: List<u8>) ! VfsError {
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        let limit = u64.wrap(i64.MAX)
+        if offset > limit or u64(data.len()) > limit - offset { fail VfsError.BadArg }
+        let path = try resolve(self.root, name)
+        let missing = match kind(path) {
+            ok(none) => true,
+            ok(some(Kind.File)) => false,
+            ok(_) => fail VfsError.BadArg,
+            err(e) => fail map_fs(e),
+        }
+        let parent = parent_dir(path) ?? self.root.copy()
+        if let err(e) = make_dir_all(parent) { fail map_fs(e) }
+        if missing {
+            match create_new(path, 0o600) {
+                ok(file) => {
+                    if let err(e) = file.write_parts([(offset, data.copy())], false) {
+                        if let err(_) = file.close() {}
+                        fail map_fs(e)
+                    }
+                    if let err(e) = file.close() { fail map_fs(e) }
+                    return
+                },
+                err(FsError.Exists) => try check_regular(path, true),
+                err(e) => fail map_fs(e),
+            }
+        }
+        if let err(e) = write_parts(path, [(offset, data.copy())], false) { fail map_fs(e) }
+    }
+
+    fn size(self, name: String) -> u64 ! VfsError {
+        let path = try resolve(self.root, name)
+        try check_regular(path, true)
+        return match metadata(path) {
+            ok(info) => info.size,
+            err(e) => fail map_fs(e),
+        }
+    }
+
+    fn rename(self, from: String, to: String) ! VfsError {
+        let src = try resolve(self.root, from)
+        let dst = try resolve(self.root, to)
+        try check_regular(src, true)
+        try check_regular(dst, false)
+        if src == dst { return }
+        if let err(e) = rename_synced(src, dst) { fail map_fs(e) }
+    }
+
+    fn remove(self, name: String) ! VfsError {
+        let path = try resolve(self.root, name)
+        try check_regular(path, true)
+        if let err(e) = remove_file(path) { fail map_fs(e) }
+    }
+
+    fn sync(self, name: String) ! VfsError {
+        if not self.sync_enabled { return }
+        if name.is_empty() {
+            match kind(self.root) {
+                ok(some(Kind.Dir)) => return,
+                _ => fail VfsError.Io(String("store root missing")),
+            }
+        }
+        let path = try resolve(self.root, name)
+        try check_regular(path, true)
+        let file = match open(path) {
+            ok(f) => f,
+            err(e) => fail map_fs(e),
+        }
+        if let err(e) = file.sync() {
+            if let err(_) = file.close() {}
+            fail map_fs(e)
+        }
+        if let err(e) = file.close() { fail map_fs(e) }
+    }
+}

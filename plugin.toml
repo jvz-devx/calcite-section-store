@@ -1,4 +1,4 @@
 id = "section_store"
-version = "0.1.0"
-api_version = "1.0"
-capabilities = ["providers"]
+version = "0.2.0"
+api_version = "1.7"
+capabilities = ["providers", "dynamic_worlds"]

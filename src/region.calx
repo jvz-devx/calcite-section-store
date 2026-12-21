@@ -12,7 +12,7 @@ import std.zstd.{xxh64}
 import src.codec.{Base, Records, load as decode_chunk, pack_pos, prepare_raw, save_cached}
 
 const MAGIC: u32 = 0x32524e43
-const FORMAT_VERSION: u16 = 2
+pub const FORMAT_VERSION: u16 = 2
 pub const FLAG_REFUSED: u16 = 1
 pub const SLOT_TOMBSTONE: u32 = 1
 

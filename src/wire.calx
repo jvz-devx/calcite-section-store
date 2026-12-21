@@ -1,0 +1,319 @@
+/// Calcite storage wire-v1 protocol codec and dispatcher, matching
+/// `ellipog/calcite/src/plugin/storage_wire.calx` (PR #960 + PR #991 + PR #1226).
+/// Zero `std.fs`, zero `unsafe`.
+module src.wire
+
+import std.bytes.{i32_le, put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import src.cnr_vfs.{
+    CNR_FORMAT_VERSION,
+    CnrError,
+    ReadOutcome,
+    Rev16,
+    StoreKind,
+    verify_commit_file,
+    vfs_delete_record,
+    vfs_flush,
+    vfs_presence,
+    vfs_read_record,
+    vfs_read_sections,
+    vfs_save_record,
+    vfs_save_sections,
+    vfs_scan
+}
+import src.vfs.{StoreFs}
+
+pub const WIRE_VERSION: u32 = 1
+
+pub const OP_OPEN: u32 = 0
+pub const OP_CLOSE: u32 = 1
+pub const OP_READ: u32 = 2
+pub const OP_SAVE: u32 = 3
+pub const OP_DELETE: u32 = 4
+pub const OP_FLUSH: u32 = 5
+pub const OP_PRESENCE: u32 = 6
+pub const OP_SCAN: u32 = 7
+pub const OP_READ_SECTIONS: u32 = 8
+pub const OP_SAVE_SECTIONS: u32 = 9
+
+const OPEN_SECTIONS_FLAG: u32 = 1
+
+const REPLY_OK: u8 = 0
+const REPLY_ABSENT: u8 = 1
+const REPLY_CORRUPT: u8 = 2
+const REPLY_FAILED: u8 = 3
+const REPLY_CONFLICT: u8 = 4
+
+fn put_blob(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+fn put_rev(out: mut List<u8>, rev: Rev16) {
+    for b in rev {
+        out.push(b)
+    }
+}
+
+fn rev_at(bytes: List<u8>, at: usize) -> Rev16 {
+    var out: Rev16 = [0; 16]
+    for i in 0usize..16 {
+        out[i] = bytes[at + i]
+    }
+    return out
+}
+
+pub fn reply_ok() -> List<u8> {
+    return [REPLY_OK]
+}
+
+pub fn reply_section_deltas() -> List<u8> {
+    var out: List<u8> = [REPLY_OK]
+    put_u32_le(mut out, OPEN_SECTIONS_FLAG)
+    return out
+}
+
+pub fn reply_absent() -> List<u8> {
+    return [REPLY_ABSENT]
+}
+
+pub fn reply_conflict() -> List<u8> {
+    return [REPLY_CONFLICT]
+}
+
+pub fn reply_corrupt(reason: String) -> List<u8> {
+    var out: List<u8> = [REPLY_CORRUPT]
+    put_blob(mut out, reason.to_bytes())
+    return out
+}
+
+/// Encodes `StorageReply.Failed(transient, reason)`.
+/// Per `storage_wire.calx:218`, `bytes[1] == 0` is `transient = true` and `1` is permanent.
+pub fn reply_failed(transient: bool, reason: String) -> List<u8> {
+    var out: List<u8> = [REPLY_FAILED, if transient { 0u8 } else { 1u8 }]
+    put_blob(mut out, reason.to_bytes())
+    return out
+}
+
+pub fn reply_found(rev: Rev16, payload: List<u8>) -> List<u8> {
+    var out: List<u8> = [REPLY_OK]
+    put_rev(mut out, rev)
+    put_blob(mut out, payload)
+    return out
+}
+
+pub fn reply_accepted(rev: Rev16) -> List<u8> {
+    var out: List<u8> = [REPLY_OK]
+    put_rev(mut out, rev)
+    return out
+}
+
+pub fn reply_durable(seq: u64) -> List<u8> {
+    var out: List<u8> = [REPLY_OK]
+    put_u64_le(mut out, seq)
+    return out
+}
+
+pub fn reply_present(bits: List<u64>) -> List<u8> {
+    var out: List<u8> = [REPLY_OK]
+    for i in 0usize..16 {
+        put_u64_le(mut out, if i < bits.len() { bits[i] } else { 0u64 })
+    }
+    return out
+}
+
+pub fn reply_regions(regions: List<(i32, i32)>) -> List<u8> {
+    var out: List<u8> = [REPLY_OK]
+    put_u32_le(mut out, u32.wrap(regions.len()))
+    for pair in regions {
+        put_i32_le(mut out, pair.0)
+        put_i32_le(mut out, pair.1)
+    }
+    return out
+}
+
+fn encode_error(e: CnrError) -> List<u8> {
+    return match e {
+        CnrError.Corrupt(why) => reply_corrupt(why),
+        CnrError.Conflict => reply_conflict(),
+        CnrError.Failed(transient, why) => reply_failed(transient, why),
+    }
+}
+
+/// Extracts the 64-bit `store` handle from a wire-v1 `Open` request, if valid.
+pub fn open_request_handle(input: List<u8>) -> u64? {
+    if input.len() < 40 { return none }
+    if u32_le(input, 0) != WIRE_VERSION or u32_le(input, 4) != OP_OPEN { return none }
+    let dim_len = usize(u32_le(input, 24))
+    if input.len() != 28 + dim_len + 12 { return none }
+    return some(u64_le(input, 28 + dim_len + 4))
+}
+
+/// Dispatches one Calcite wire-v1 storage request against `fs`.
+/// Never returns negative ABI faults for storage errors; all storage errors
+/// are encoded as `StorageReply` frames (`Corrupt`, `Failed`, `Conflict`).
+pub fn handle_wire_request(fs: dyn StoreFs, input: List<u8>, negotiate_sections: bool) -> List<u8> {
+    if input.len() < 8 {
+        return reply_failed(false, String("wire-v1 request shorter than 8 bytes"))
+    }
+    if u32_le(input, 0) != WIRE_VERSION {
+        return reply_failed(false, "unsupported wire version {u32_le(input, 0)}")
+    }
+    let op = u32_le(input, 4)
+
+    if op == OP_OPEN {
+        if input.len() < 40 {
+            return reply_failed(false, String("truncated Open request"))
+        }
+        let dim_len = usize(u32_le(input, 24))
+        if input.len() != 28 + dim_len + 12 {
+            return reply_failed(false, String("malformed Open request length"))
+        }
+        let format = u32_le(input, 28 + dim_len)
+        if format != CNR_FORMAT_VERSION {
+            return reply_failed(false, "unsupported storage format {format} (expected {CNR_FORMAT_VERSION})")
+        }
+        match verify_commit_file(fs) {
+            ok(_) => return if negotiate_sections { reply_section_deltas() } else { reply_ok() },
+            err(e) => return encode_error(e),
+        }
+    }
+
+    if op == OP_CLOSE {
+        if input.len() != 8 {
+            return reply_failed(false, String("malformed Close request"))
+        }
+        return reply_ok()
+    }
+
+    if op == OP_READ {
+        if input.len() != 17 {
+            return reply_failed(false, String("malformed Read request"))
+        }
+        let kind = StoreKind.from_byte(input[8]) else return reply_failed(false, String("unknown record kind"))
+        let cx = i32_le(input, 9)
+        let cz = i32_le(input, 13)
+        return match vfs_read_record(fs, kind, cx, cz) {
+            ok(ReadOutcome.Absent) => reply_absent(),
+            ok(ReadOutcome.Found(rev, bytes)) => reply_found(rev, bytes),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_SAVE {
+        if input.len() < 46 {
+            return reply_failed(false, String("truncated Save request"))
+        }
+        let kind = StoreKind.from_byte(input[8]) else return reply_failed(false, String("unknown record kind"))
+        let cx = i32_le(input, 9)
+        let cz = i32_le(input, 13)
+        let has_base = input[25]
+        if has_base > 1 { return reply_failed(false, String("invalid has_base flag")) }
+        let at: usize = if has_base == 0 { 26 } else { 42 }
+        if input.len() < at + 20 { return reply_failed(false, String("truncated Save mutation")) }
+        let base_rev: Rev16? = if has_base == 1 { some(rev_at(input, 26)) } else { none }
+        let next_rev = rev_at(input, at)
+        let blob_len = usize(u32_le(input, at + 16))
+        if input.len() != at + 20 + blob_len {
+            return reply_failed(false, String("malformed Save payload length"))
+        }
+        let payload = input[at + 20..].copy()
+        return match vfs_save_record(fs, kind, cx, cz, base_rev, next_rev, payload) {
+            ok(accepted) => reply_accepted(accepted),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_DELETE {
+        if input.len() < 42 {
+            return reply_failed(false, String("truncated Delete request"))
+        }
+        let kind = StoreKind.from_byte(input[8]) else return reply_failed(false, String("unknown record kind"))
+        let cx = i32_le(input, 9)
+        let cz = i32_le(input, 13)
+        let has_base = input[25]
+        if has_base > 1 { return reply_failed(false, String("invalid has_base flag")) }
+        let at: usize = if has_base == 0 { 26 } else { 42 }
+        if input.len() != at + 16 { return reply_failed(false, String("malformed Delete request length")) }
+        let base_rev: Rev16? = if has_base == 1 { some(rev_at(input, 26)) } else { none }
+        let next_rev = rev_at(input, at)
+        return match vfs_delete_record(fs, kind, cx, cz, base_rev, next_rev) {
+            ok(accepted) => reply_accepted(accepted),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_FLUSH {
+        if input.len() != 16 {
+            return reply_failed(false, String("malformed Flush request"))
+        }
+        let seq = u64_le(input, 8)
+        return match vfs_flush(fs, seq) {
+            ok(durable) => reply_durable(durable),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_PRESENCE {
+        if input.len() != 17 {
+            return reply_failed(false, String("malformed Presence request"))
+        }
+        let kind = StoreKind.from_byte(input[8]) else return reply_failed(false, String("unknown record kind"))
+        let rx = i32_le(input, 9)
+        let rz = i32_le(input, 13)
+        return match vfs_presence(fs, kind, rx, rz) {
+            ok(bits) => reply_present(bits),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_SCAN {
+        if input.len() != 9 {
+            return reply_failed(false, String("malformed Scan request"))
+        }
+        let kind = StoreKind.from_byte(input[8]) else return reply_failed(false, String("unknown record kind"))
+        return match vfs_scan(fs, kind) {
+            ok(regions) => reply_regions(regions),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_READ_SECTIONS {
+        if input.len() != 17 or input[8] != 0 {
+            return reply_failed(false, String("malformed ReadSections request"))
+        }
+        let cx = i32_le(input, 9)
+        let cz = i32_le(input, 13)
+        return match vfs_read_sections(fs, cx, cz) {
+            ok(ReadOutcome.Absent) => reply_absent(),
+            ok(ReadOutcome.Found(rev, snap)) => reply_found(rev, snap),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_SAVE_SECTIONS {
+        if input.len() < 47 or input[8] != 0 {
+            return reply_failed(false, String("truncated SaveSections request"))
+        }
+        let cx = i32_le(input, 9)
+        let cz = i32_le(input, 13)
+        let has_base = input[25]
+        if has_base > 1 { return reply_failed(false, String("invalid has_base flag")) }
+        let at: usize = if has_base == 0 { 26 } else { 42 }
+        if input.len() < at + 21 { return reply_failed(false, String("truncated SaveSections body")) }
+        let base_rev: Rev16? = if has_base == 1 { some(rev_at(input, 26)) } else { none }
+        let next_rev = rev_at(input, at)
+        let snap_flag = input[at + 16]
+        if snap_flag > 1 { return reply_failed(false, String("invalid SaveSections snapshot flag")) }
+        let blob_len = usize(u32_le(input, at + 17))
+        if input.len() != at + 21 + blob_len {
+            return reply_failed(false, String("malformed SaveSections payload length"))
+        }
+        let encoded = input[at + 21..].copy()
+        return match vfs_save_sections(fs, cx, cz, base_rev, next_rev, snap_flag == 1, encoded) {
+            ok(accepted) => reply_accepted(accepted),
+            err(e) => encode_error(e),
+        }
+    }
+
+    return reply_failed(false, "unknown wire-v1 op {op}")
+}

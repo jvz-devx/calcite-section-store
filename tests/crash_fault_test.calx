@@ -364,9 +364,10 @@ fn test_revisions_and_tombstones_across_compaction() {
     }
     if ds.flush() != none { panic("flush 1 failed") }
 
-    // Delete on Chunk/Poi must be Permanent.
+    // Delete on Chunk must be Permanent; Poi delete is allowed (#618) with revision CAS.
     match ds.delete_checked(RecordKind.Chunk, 0, 0, 2, 3) { OpResult.Permanent(_) => {}, _ => panic("chunk delete must be permanent") }
-    match ds.delete_checked(RecordKind.Poi, 0, 0, 0, 1) { OpResult.Permanent(_) => {}, _ => panic("poi delete must be permanent") }
+    match ds.save_checked(RecordKind.Poi, 1, 1, 0, 1, e1.copy()) { OpResult.Accepted(1) => {}, _ => panic("poi save 0->1 failed") }
+    match ds.delete_checked(RecordKind.Poi, 1, 1, 1, 2) { OpResult.Accepted(2) => {}, _ => panic("poi delete 1->2 failed") }
 
     // Delete colliding with a live record at rev 1 MUST conflict (not accepted!).
     match ds.delete_checked(RecordKind.Entities, 2, 3, 0, 1) {
@@ -411,6 +412,14 @@ fn test_revisions_and_tombstones_across_compaction() {
     if ds2.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none {
         panic("reopen failed")
     }
+    match ds2.load(RecordKind.Poi, 1, 1) {
+        InstanceRead.Absent => {},
+        _ => panic("tombstoned poi revived after reopen"),
+    }
+    match ds2.save_checked(RecordKind.Poi, 1, 1, 0, 1, e1.copy()) {
+        OpResult.Conflict(2) => {},
+        _ => panic("stale poi save did not see tombstone rev=2 after reopen"),
+    }
     match ds2.load(RecordKind.Entities, 2, 3) {
         InstanceRead.Absent => {},
         _ => panic("tombstoned entity revived after compaction"),
@@ -433,6 +442,14 @@ fn test_revisions_and_tombstones_across_compaction() {
         _ => panic("revival save 2->3 failed"),
     }
     if ds2.flush() != none { panic("flush revival failed") }
+    match ds2.load(RecordKind.Poi, 1, 1) {
+        InstanceRead.Absent => {},
+        _ => panic("tombstoned poi revived after reopen"),
+    }
+    match ds2.save_checked(RecordKind.Poi, 1, 1, 0, 1, e1.copy()) {
+        OpResult.Conflict(2) => {},
+        _ => panic("stale poi save did not see tombstone rev=2 after reopen"),
+    }
     match ds2.load(RecordKind.Entities, 2, 3) {
         InstanceRead.Present(b) => if b != e2 { panic("revived entity mismatch") },
         _ => panic("revived entity missing"),

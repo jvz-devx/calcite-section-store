@@ -1,0 +1,82 @@
+/// Abstract scoped file backend matching Calcite's `storage_file_*` ABI
+/// (PR #960 + PR #1226 / D2310). Zero `std.fs`, zero `unsafe`.
+module src.vfs
+
+/// Maximum single transfer size enforced by Calcite `StorageFiles` (16 MiB).
+pub const MAX_TRANSFER: usize = 16777216
+
+/// Scoped file error mapped from Calcite ABI status codes or local filesystem errors.
+pub enum VfsError {
+    NotFound
+    BadArg
+    StaleHandle
+    Budget
+    Io(String)
+}
+
+impl VfsError {
+    pub fn message(self) -> String {
+        return match self {
+            VfsError.NotFound => String("file not found"),
+            VfsError.BadArg => String("invalid storage path or range"),
+            VfsError.StaleHandle => String("stale store handle"),
+            VfsError.Budget => String("storage transfer exceeded 16 MiB budget"),
+            VfsError.Io(msg) => msg.copy(),
+        }
+    }
+
+    pub fn is_transient(self) -> bool {
+        return match self {
+            VfsError.Io(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Host-sandboxed relative-path file operations inside one opened store root.
+pub interface StoreFs {
+    fn read(self, name: String) -> List<u8> ! VfsError
+    fn replace(self, name: String, data: List<u8>) ! VfsError
+    fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! VfsError
+    fn write_at(self, name: String, offset: u64, data: List<u8>) ! VfsError
+    fn size(self, name: String) -> u64 ! VfsError
+    fn rename(self, from: String, to: String) ! VfsError
+    fn remove(self, name: String) ! VfsError
+    fn sync(self, name: String) ! VfsError
+}
+
+/// Reads exactly `len` bytes at `offset`, chunking across `MAX_TRANSFER` if needed.
+/// Returns fewer bytes only if EOF is reached before `offset + len`.
+pub fn read_range(fs: dyn StoreFs, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+    if len <= MAX_TRANSFER {
+        return try fs.read_at(name, offset, len)
+    }
+    var out = List<u8>()
+    out.reserve(len)
+    var pos = offset
+    var remaining = len
+    while remaining > 0 {
+        let take = if remaining > MAX_TRANSFER { MAX_TRANSFER } else { remaining }
+        let chunk = try fs.read_at(name.copy(), pos, take)
+        let got = chunk.len()
+        out.extend(chunk)
+        if got < take { break }
+        pos += u64(got)
+        remaining -= got
+    }
+    return out
+}
+
+/// Writes all of `data` starting at `offset`, chunking across `MAX_TRANSFER` if needed.
+pub fn write_range(fs: dyn StoreFs, name: String, offset: u64, data: List<u8>) ! VfsError {
+    if data.len() <= MAX_TRANSFER {
+        try fs.write_at(name, offset, data)
+        return
+    }
+    var off = 0usize
+    while off < data.len() {
+        let end = if data.len() - off > MAX_TRANSFER { off + MAX_TRANSFER } else { data.len() }
+        try fs.write_at(name.copy(), offset + u64(off), data[off..end].copy())
+        off = end
+    }
+}

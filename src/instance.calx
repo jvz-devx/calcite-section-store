@@ -206,7 +206,8 @@ impl DimensionStore {
     }
 
     /// Deletes one record of `kind` at `(x, z)`.
-    /// Per Calcite `StorageInstance` rules, only `RecordKind.Entities` may be deleted.
+    /// Per Calcite `StorageInstance` rules (`#618`), `Entities` and `Poi` may be
+    /// deleted while `Chunk` deletes are refused.
     pub fn delete(mut self, kind: RecordKind, x: i32, z: i32) -> String? {
         if not self.opened {
             return some(String("store is closed"))
@@ -216,14 +217,17 @@ impl DimensionStore {
                 self.entities.stage_delete(x, z)
                 none
             },
+            RecordKind.Poi => {
+                self.poi.stage_delete(x, z)
+                none
+            },
             RecordKind.Chunk => some(String("delete is refused for chunk records")),
-            RecordKind.Poi => some(String("delete is refused for POI records")),
         }
     }
 
     /// Revision-checked delete (`STORAGE.md` P0): stores a durable tombstone
     /// carrying `new_rev` that survives compaction so stale-base saves still
-    /// detect conflicts.
+    /// detect conflicts. Allowed on `Entities` and `Poi`; refused on `Chunk`.
     pub fn delete_checked(mut self, kind: RecordKind, x: i32, z: i32, base_rev: u64, new_rev: u64) -> OpResult {
         if not self.opened { return OpResult.Permanent(String("store is closed")) }
         if new_rev == 0 or new_rev <= base_rev {
@@ -231,8 +235,8 @@ impl DimensionStore {
         }
         return match kind {
             RecordKind.Entities => delete_checked_on(mut self.entities, x, z, base_rev, new_rev),
+            RecordKind.Poi => delete_checked_on(mut self.poi, x, z, base_rev, new_rev),
             RecordKind.Chunk => OpResult.Permanent(String("delete is refused for chunk records")),
-            RecordKind.Poi => OpResult.Permanent(String("delete is refused for POI records")),
         }
     }
 

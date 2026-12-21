@@ -1,0 +1,77 @@
+/// Calcite host ABI implementation of `StoreFs` backed by `storage_file_*`
+/// (ABI slots 180-184 from PR #960 and 218-220 / API 1.3 from PR #1226).
+/// Zero `std.fs`, zero `unsafe` — compiles cleanly under `--safe-only` and WASM.
+module src.host_vfs
+
+import calcite.{
+    STATUS_BAD_ARGUMENT,
+    STATUS_BUDGET_EXCEEDED,
+    STATUS_NOT_FOUND,
+    STATUS_STALE_HANDLE
+}
+import calcite.abi
+import src.vfs.{MAX_TRANSFER, StoreFs, VfsError}
+
+pub struct HostFs {
+    pub ctx: u64
+    pub handle: u64
+}
+
+fn map_status(op: str, status: i32) -> VfsError {
+    if status == STATUS_NOT_FOUND { return VfsError.NotFound }
+    if status == STATUS_BAD_ARGUMENT { return VfsError.BadArg }
+    if status == STATUS_STALE_HANDLE { return VfsError.StaleHandle }
+    if status == STATUS_BUDGET_EXCEEDED { return VfsError.Budget }
+    return VfsError.Io("{op} failed with status {status}")
+}
+
+impl StoreFs for HostFs {
+    fn read(self, name: String) -> List<u8> ! VfsError {
+        var out = List<u8>()
+        let status = abi.storage_file_read(self.ctx, self.handle, name, mut out)
+        if status < 0 { fail map_status("storage_file_read", status) }
+        return out
+    }
+
+    fn replace(self, name: String, data: List<u8>) ! VfsError {
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        let status = abi.storage_file_replace(self.ctx, self.handle, name, data)
+        if status < 0 { fail map_status("storage_file_replace", status) }
+    }
+
+    fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+        if len > MAX_TRANSFER { fail VfsError.Budget }
+        var out = List<u8>()
+        let status = abi.storage_file_read_at(self.ctx, self.handle, name, offset, u32.wrap(len), mut out)
+        if status < 0 { fail map_status("storage_file_read_at", status) }
+        return out
+    }
+
+    fn write_at(self, name: String, offset: u64, data: List<u8>) ! VfsError {
+        if data.len() > MAX_TRANSFER { fail VfsError.Budget }
+        let status = abi.storage_file_write_at(self.ctx, self.handle, name, offset, data)
+        if status < 0 { fail map_status("storage_file_write_at", status) }
+    }
+
+    fn size(self, name: String) -> u64 ! VfsError {
+        var out = 0u64
+        let status = abi.storage_file_size(self.ctx, self.handle, name, mut out)
+        if status < 0 { fail map_status("storage_file_size", status) }
+        return out
+    }
+
+    fn rename(self, from: String, to: String) ! VfsError {
+        let status = abi.storage_file_rename(self.ctx, self.handle, from, to)
+        if status < 0 { fail map_status("storage_file_rename", status) }
+    }
+
+    fn remove(self, name: String) ! VfsError {
+        let status = abi.storage_file_remove(self.ctx, self.handle, name)
+        if status < 0 { fail map_status("storage_file_remove", status) }
+    }
+
+    fn sync(self, name: String) ! VfsError {
+        let status = abi.storage_file_sync(self.ctx, self.handle, name)
+        if status < 0 { fail map_status("storage_file_sync", status) }
+    }
+}

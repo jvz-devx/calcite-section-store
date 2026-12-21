@@ -1,0 +1,447 @@
+/// End-to-end tests for the Calcite wire-v1 + positional-I/O + format-3
+/// section-delta `.cnr` v3 storage engine (`PR #960` + `PR #991` + `PR #1226`).
+/// Run with `CALX_LEAKS=1 calx run tests/wire_test.calx`.
+module tests.wire_test
+
+import std.bytes.{i32_le, put_i32_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.fs.{make_dir_all, open, remove_dir_all, temp_dir}
+import std.random.{Random}
+import src.cnr_vfs.{
+    CNR3_HEADER_SIZE,
+    CNR3_SLOT_SIZE,
+    CNR_FORMAT_VERSION,
+    Rev16,
+    StoreKind,
+    region_rel_path,
+    vfs_compact_region
+}
+import src.local_vfs.{LocalFs}
+import src.section_delta.{SectionEntry, SectionState, read_section_state, wire_section_revision}
+import src.wire.{
+    OP_CLOSE,
+    OP_DELETE,
+    OP_FLUSH,
+    OP_OPEN,
+    OP_PRESENCE,
+    OP_READ,
+    OP_READ_SECTIONS,
+    OP_SAVE,
+    OP_SAVE_SECTIONS,
+    OP_SCAN,
+    WIRE_VERSION,
+    handle_wire_request
+}
+
+fn fresh_dir(tag: str) -> String {
+    var rng = Random.system()
+    let id = rng.next_u64()
+    let dir = "{temp_dir()!}/calcite-wire-test-{tag}-{id}"
+    make_dir_all(dir)!
+    return dir
+}
+
+fn make_rev(seed: u8) -> Rev16 {
+    var r: Rev16 = [0; 16]
+    for i in 0usize..16 {
+        r[i] = u8.wrap(u32(seed) + u32.wrap(i) * 13)
+    }
+    if r[0] == 0 { r[0] = 1 }
+    return r
+}
+
+fn put_blob(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+fn put_rev(out: mut List<u8>, rev: Rev16) {
+    for b in rev { out.push(b) }
+}
+
+fn enc_open(world: Rev16, dim: String, format: u32, handle: u64) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_OPEN)
+    put_rev(mut out, world)
+    put_blob(mut out, dim.to_bytes())
+    put_u32_le(mut out, format)
+    put_u64_le(mut out, handle)
+    return out
+}
+
+fn enc_close() -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_CLOSE)
+    return out
+}
+
+fn enc_read(kind: u8, cx: i32, cz: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_READ)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    return out
+}
+
+fn enc_save(kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, payload: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SAVE)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base {
+        out.push(1)
+        put_rev(mut out, b)
+    } else {
+        out.push(0)
+    }
+    put_rev(mut out, next)
+    put_blob(mut out, payload)
+    return out
+}
+
+fn enc_delete(kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_DELETE)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base {
+        out.push(1)
+        put_rev(mut out, b)
+    } else {
+        out.push(0)
+    }
+    put_rev(mut out, next)
+    return out
+}
+
+fn enc_flush(seq: u64) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_FLUSH)
+    put_u64_le(mut out, seq)
+    return out
+}
+
+fn enc_presence(kind: u8, rx: i32, rz: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_PRESENCE)
+    out.push(kind)
+    put_i32_le(mut out, rx)
+    put_i32_le(mut out, rz)
+    return out
+}
+
+fn enc_scan(kind: u8) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SCAN)
+    out.push(kind)
+    return out
+}
+
+fn enc_read_sections(cx: i32, cz: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_READ_SECTIONS)
+    out.push(0)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    return out
+}
+
+fn enc_save_sections(cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, snapshot: bool, payload: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SAVE_SECTIONS)
+    out.push(0)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base {
+        out.push(1)
+        put_rev(mut out, b)
+    } else {
+        out.push(0)
+    }
+    put_rev(mut out, next)
+    out.push(if snapshot { 1u8 } else { 0u8 })
+    put_blob(mut out, payload)
+    return out
+}
+
+fn put_nbt_key(out: mut List<u8>, tag: u8, name: str) {
+    out.push(tag)
+    let bytes = String(name).to_bytes()
+    put_u16_be(mut out, u16.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+fn build_chunk_nbt(cx: i32, cz: i32, tick: u32) -> List<u8> {
+    var out = List<u8>()
+    out.push(10)
+    put_u16_be(mut out, 0)
+    put_nbt_key(mut out, 3, "xPos")
+    put_u32_be(mut out, u32.wrap(cx))
+    put_nbt_key(mut out, 3, "zPos")
+    put_u32_be(mut out, u32.wrap(cz))
+    put_nbt_key(mut out, 3, "tick")
+    put_u32_be(mut out, tick)
+    put_nbt_key(mut out, 9, "sections")
+    out.push(10)
+    put_u32_be(mut out, 4)
+    for y in 0u32..4 {
+        put_nbt_key(mut out, 1, "Y")
+        out.push(u8.wrap(y))
+        put_nbt_key(mut out, 12, "words")
+        put_u32_be(mut out, 32)
+        for i in 0u32..32 {
+            put_u32_be(mut out, y * 17 + i)
+            put_u32_be(mut out, if y == 1 and i == 0 { tick } else { i * 97 })
+        }
+        out.push(0)
+    }
+    out.push(0)
+    return out
+}
+
+fn assert_accepted(reply: List<u8>, expected: Rev16) {
+    assert(reply.len() == 17 and reply[0] == 0)
+    for i in 0usize..16 {
+        assert(reply[1 + i] == expected[i])
+    }
+}
+
+fn test_open_whole_nbt_tombstones_scan_and_compaction() {
+    let dir = fresh_dir("whole")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+
+    // 1. Open negotiates SectionDeltas ([0, 1, 0, 0, 0]) and rejects wrong format.
+    let world = make_rev(1)
+    let r_open = handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 99), true)
+    assert(r_open == [0u8, 1, 0, 0, 0])
+    let r_bad_fmt = handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), 999, 99), true)
+    assert(r_bad_fmt.len() >= 6 and r_bad_fmt[0] == 3 and r_bad_fmt[1] == 1)
+
+    // 2. Missing read -> Absent ([1]).
+    assert(handle_wire_request(fs, enc_read(0, 3, -5), true) == [1u8])
+    assert(handle_wire_request(fs, enc_read(1, 3, -5), true) == [1u8])
+    assert(handle_wire_request(fs, enc_read(2, 3, -5), true) == [1u8])
+
+    // 3. Whole-NBT Chunk save v1 -> Read -> Delta save v2 -> Redelivery -> Stale Conflict.
+    let r1 = make_rev(10)
+    let r2 = make_rev(20)
+    let r3 = make_rev(30)
+    let c1 = build_chunk_nbt(3, -5, 100)
+    let c2 = build_chunk_nbt(3, -5, 200)
+
+    assert_accepted(handle_wire_request(fs, enc_save(0, 3, -5, 1, none, r1, c1.copy()), false), r1)
+    let got1 = handle_wire_request(fs, enc_read(0, 3, -5), false)
+    assert(got1[0] == 0 and got1[1..17] == r1[..] and usize(u32_le(got1, 17)) == c1.len() and got1[21..] == c1)
+
+    // Redelivery of r1 with identical payload -> Accepted(r1); with different payload -> Conflict.
+    assert_accepted(handle_wire_request(fs, enc_save(0, 3, -5, 1, none, r1, c1.copy()), false), r1)
+    assert(handle_wire_request(fs, enc_save(0, 3, -5, 1, none, r1, c2.copy()), false) == [4u8])
+
+    // Update r1 -> r2; stale base none -> Conflict.
+    assert(handle_wire_request(fs, enc_save(0, 3, -5, 2, none, r2, c2.copy()), false) == [4u8])
+    assert_accepted(handle_wire_request(fs, enc_save(0, 3, -5, 2, some(r1), r2, c2.copy()), false), r2)
+    let got2 = handle_wire_request(fs, enc_read(0, 3, -5), false)
+    assert(got2[0] == 0 and got2[1..17] == r2[..] and got2[21..] == c2)
+
+    // Delete on Chunk is refused (permanent Failed: tag 3, byte 1 == 1).
+    let r_del_chunk = handle_wire_request(fs, enc_delete(0, 3, -5, 3, some(r2), r3), false)
+    assert(r_del_chunk.len() >= 6 and r_del_chunk[0] == 3 and r_del_chunk[1] == 1)
+
+    // 4. Entities + POI save, delete tombstone, redelivery, absence vs tombstone distinction.
+    let e_payload: List<u8> = [10, 0, 0, 1, 0, 1, 120, 42, 0]
+    let p_payload: List<u8> = [10, 0, 0, 1, 0, 1, 112, 77, 0]
+    let er1 = make_rev(40)
+    let er2 = make_rev(41)
+    let pr1 = make_rev(50)
+    let pr2 = make_rev(51)
+
+    assert_accepted(handle_wire_request(fs, enc_save(1, 0, 0, 3, none, er1, e_payload.copy()), true), er1)
+    assert_accepted(handle_wire_request(fs, enc_save(2, 0, 0, 4, none, pr1, p_payload.copy()), true), pr1)
+    // Delete Entities and POI -> durable tombstones.
+    assert_accepted(handle_wire_request(fs, enc_delete(1, 0, 0, 5, some(er1), er2), true), er2)
+    assert_accepted(handle_wire_request(fs, enc_delete(2, 0, 0, 6, some(pr1), pr2), true), pr2)
+    // Idempotent redelivery of delete at er2 -> Accepted(er2); save at er2 on tombstone -> Conflict!
+    assert_accepted(handle_wire_request(fs, enc_delete(1, 0, 0, 5, some(er1), er2), true), er2)
+    assert(handle_wire_request(fs, enc_save(1, 0, 0, 5, some(er1), er2, e_payload.copy()), true) == [4u8])
+
+    // Read on tombstoned Entities/POI returns Found(rev, []) — NOT Absent!
+    let tomb_e = handle_wire_request(fs, enc_read(1, 0, 0), true)
+    assert(tomb_e.len() == 21 and tomb_e[0] == 0 and tomb_e[1..17] == er2[..] and u32_le(tomb_e, 17) == 0)
+    let tomb_p = handle_wire_request(fs, enc_read(2, 0, 0), true)
+    assert(tomb_p.len() == 21 and tomb_p[0] == 0 and tomb_p[1..17] == pr2[..] and u32_le(tomb_p, 17) == 0)
+
+    // Flush returns Durable(6).
+    let r_flush = handle_wire_request(fs, enc_flush(6), true)
+    assert(r_flush.len() == 9 and r_flush[0] == 0 and u64_le(r_flush, 1) == 6)
+
+    // Presence & Scan: Chunk (3, -5) is in region (0, -1); Entities (0, 0) is tombstoned so absent from Scan!
+    let pres_c = handle_wire_request(fs, enc_presence(0, 0, -1), true)
+    assert(pres_c.len() == 129 and pres_c[0] == 0)
+    let slot = usize.wrap((3 & 31) + ((-5 & 31) << 5))
+    assert((u64_le(pres_c, 1 + (slot >> 6) * 8) & (1u64 << (slot & 63))) != 0)
+
+    let scan_c = handle_wire_request(fs, enc_scan(0), true)
+    assert(scan_c.len() == 13 and scan_c[0] == 0 and u32_le(scan_c, 1) == 1 and i32_le(scan_c, 5) == 0 and i32_le(scan_c, 9) == -1)
+    let scan_e = handle_wire_request(fs, enc_scan(1), true)
+    assert(scan_e.len() == 5 and scan_e[0] == 0 and u32_le(scan_e, 1) == 0)
+
+    // Compaction preserves tombstones and live records.
+    _ = vfs_compact_region(fs, StoreKind.Entities, 0, 0)!
+    let tomb_after = handle_wire_request(fs, enc_read(1, 0, 0), true)
+    assert(tomb_after.len() == 21 and tomb_after[0] == 0 and tomb_after[1..17] == er2[..] and u32_le(tomb_after, 17) == 0)
+    // Stale base save after compaction still returns Conflict.
+    assert(handle_wire_request(fs, enc_save(1, 0, 0, 7, some(er1), make_rev(42), e_payload.copy()), true) == [4u8])
+
+    // Close -> Ok ([0]).
+    assert(handle_wire_request(fs, enc_close(), true) == [0u8])
+    remove_dir_all(dir)!
+    println("wire_test: whole-NBT + tombstones + scan + compaction OK")
+}
+
+fn test_section_deltas_and_folding() {
+    let dir = fresh_dir("sections")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+
+    // Initial ReadSections -> Absent ([1]).
+    assert(handle_wire_request(fs, enc_read_sections(7, -3), true) == [1u8])
+
+    // Build initial snapshot (rev 1) with 4 sections + metadata.
+    var s1 = SectionState { revision: 1 }
+    for i in 0u32..4 {
+        let data: List<u8> = [u8.wrap(i + 1); 2048]
+        s1.sections.insert(i, data)
+    }
+    s1.metadata.insert(String("InhabitedTime"), [1, 2, 3, 4])
+    let snap1 = s1.encode_snapshot()!
+    let rev1 = wire_section_revision(1)
+
+    assert_accepted(handle_wire_request(fs, enc_save_sections(7, -3, 1, none, rev1, true, snap1.copy()), true), rev1)
+
+    // Apply 10 incremental single-section deltas (rev 2..11), exercising both
+    // delta-chain fast path (rev 2..9) and automatic base fold (rev 10+).
+    var expected = s1.copy()
+    for step in 2u64..12 {
+        let prev = step - 1
+        let sec_data: List<u8> = [u8.wrap(step); 2048]
+        let slot_idx = u32.wrap(step % 4)
+        let entry = SectionEntry {
+            base: prev,
+            revision: step,
+            snapshot: false,
+            sections: [(slot_idx, some(sec_data.copy()))],
+            metadata: [(String("Tick"), some([u8.wrap(step)]))],
+        }
+        let encoded = entry.encode()!
+        let r_prev = wire_section_revision(prev)
+        let r_next = wire_section_revision(step)
+
+        assert_accepted(handle_wire_request(fs, enc_save_sections(7, -3, step, some(r_prev), r_next, false, encoded.copy()), true), r_next)
+        // Idempotent redelivery of same delta -> Accepted(r_next).
+        assert_accepted(handle_wire_request(fs, enc_save_sections(7, -3, step, some(r_prev), r_next, false, encoded.copy()), true), r_next)
+        // Stale base -> Conflict ([4]).
+        if prev > 1 {
+            let stale_entry = SectionEntry {
+                base: 1,
+                revision: step + 100,
+                snapshot: false,
+                sections: [(slot_idx, some(sec_data.copy()))],
+                metadata: [],
+            }.encode()!
+            assert(handle_wire_request(fs, enc_save_sections(7, -3, step + 100, some(wire_section_revision(1)), wire_section_revision(step + 100), false, stale_entry), true) == [4u8])
+        }
+        _ = expected.apply(entry)!
+    }
+
+    // ReadSections matches final SectionState byte-for-byte!
+    let r_read = handle_wire_request(fs, enc_read_sections(7, -3), true)
+    assert(r_read[0] == 0 and r_read[1..17] == wire_section_revision(11)[..])
+    let snap_len = usize(u32_le(r_read, 17))
+    assert(r_read.len() == 21 + snap_len)
+    let got_state = read_section_state(r_read[21..].copy())!
+    assert(got_state == expected)
+
+    // Mismatched redelivery at rev 11 -> Conflict ([4]).
+    let bad_dup = SectionEntry {
+        base: 10,
+        revision: 11,
+        snapshot: false,
+        sections: [(0u32, some([99u8; 16]))],
+        metadata: [],
+    }.encode()!
+    assert(handle_wire_request(fs, enc_save_sections(7, -3, 11, some(wire_section_revision(10)), wire_section_revision(11), false, bad_dup), true) == [4u8])
+
+    // Flush + compact + re-read!
+    let fl = handle_wire_request(fs, enc_flush(11), true)
+    assert(fl.len() == 9 and fl[0] == 0 and u64_le(fl, 1) == 11)
+    let reclaimed = vfs_compact_region(fs, StoreKind.Chunk, 0, -1)!
+    assert(reclaimed > 0)
+    let r_after = handle_wire_request(fs, enc_read_sections(7, -3), true)
+    assert(r_after == r_read)
+
+    remove_dir_all(dir)!
+    println("wire_test: section deltas + delta-chain folding + compaction OK (reclaimed={reclaimed}B)")
+}
+
+fn test_crash_torn_root_and_corrupt_extent() {
+    let dir = fresh_dir("crash")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+
+    // Write rev 1 (gen 1 in slot 0) and rev 2 (gen 2 in slot 1).
+    let r1 = make_rev(60)
+    let r2 = make_rev(61)
+    let p1: List<u8> = [10, 0, 0, 1, 0, 1, 97, 11, 0]
+    let p2: List<u8> = [10, 0, 0, 1, 0, 1, 97, 22, 0]
+    assert_accepted(handle_wire_request(fs, enc_save(1, 1, 1, 1, none, r1, p1.copy()), true), r1)
+    assert_accepted(handle_wire_request(fs, enc_save(1, 1, 1, 2, some(r1), r2, p2.copy()), true), r2)
+    _ = handle_wire_request(fs, enc_flush(2), true)
+
+    // 1. Simulate torn write to active slot 1 (offset CNR3_SLOT_SIZE): reader must cleanly
+    // fall back to intact slot 0 (rev 1, p1)!
+    let rpath = "{dir}/{region_rel_path(StoreKind.Entities, 0, 0)}"
+    let f = open(rpath.copy())!
+    f.write_parts([(u64(CNR3_SLOT_SIZE) + 128, [0xFFu8; 64])], true)!
+    f.close()!
+
+    let fallback = handle_wire_request(fs, enc_read(1, 1, 1), true)
+    assert(fallback[0] == 0 and fallback[1..17] == r1[..] and fallback[21..] == p1)
+
+    // 2. Corrupt data extent at CNR3_HEADER_SIZE: reader must return Corrupt ([2, ...]), NEVER Absent!
+    let f2 = open(rpath.copy())!
+    f2.write_parts([(u64(CNR3_HEADER_SIZE), [0x5Au8; 8])], true)!
+    f2.close()!
+
+    let corrupt = handle_wire_request(fs, enc_read(1, 1, 1), true)
+    assert(corrupt.len() >= 5 and corrupt[0] == 2)
+
+    // 3. Corrupt commit.sec: Open must return Corrupt ([2, ...]).
+    let fc = open("{dir}/commit.sec")!
+    fc.write_parts([(0u64, [0xDEu8, 0xAD, 0xBE, 0xEF])], true)!
+    fc.close()!
+    let bad_open = handle_wire_request(fs, enc_open(make_rev(1), String("minecraft:overworld"), CNR_FORMAT_VERSION, 7), true)
+    assert(bad_open.len() >= 5 and bad_open[0] == 2)
+
+    remove_dir_all(dir)!
+    println("wire_test: torn root fallback + corrupt extent + corrupt commit.sec OK")
+}
+
+fn main() {
+    test_open_whole_nbt_tombstones_scan_and_compaction()
+    test_section_deltas_and_folding()
+    test_crash_torn_root_and_corrupt_extent()
+    println("ALL wire_test checks PASSED")
+}

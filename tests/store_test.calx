@@ -263,22 +263,25 @@ fn test_dimension_store() {
     let ent_regs = ds2.regions(RecordKind.Entities)
     if ent_regs.len() != 1 or ent_regs[0].0 != 0 or ent_regs[0].1 != 0 { panic("entity regions wrong") }
 
-    // Delete rules: refused on Chunk and Poi, allowed on Entities (persists across flush + reopen).
+    // Delete rules (#618): refused on Chunk, allowed on Entities and Poi (persists across flush + reopen).
     if ds2.delete(RecordKind.Chunk, 0, 0) == none { panic("chunk delete must be refused") }
-    if ds2.delete(RecordKind.Poi, 3, 5) == none { panic("poi delete must be refused") }
     if ds2.delete(RecordKind.Entities, 3, 5) != none { panic("entity delete failed") }
+    if ds2.delete(RecordKind.Poi, 3, 5) != none { panic("poi delete failed") }
     match ds2.load(RecordKind.Entities, 3, 5) { InstanceRead.Absent => {}, _ => panic("deleted entity still readable") }
+    match ds2.load(RecordKind.Poi, 3, 5) { InstanceRead.Absent => {}, _ => panic("deleted poi still readable") }
     if bit_set(ds2.presence(RecordKind.Entities, 0, 0), 3, 5) { panic("deleted entity still in presence") }
+    if bit_set(ds2.presence(RecordKind.Poi, 0, 0), 3, 5) { panic("deleted poi still in presence") }
     if not ds2.regions(RecordKind.Entities).is_empty() { panic("empty entity region still listed") }
+    if not ds2.regions(RecordKind.Poi).is_empty() { panic("empty poi region still listed") }
     if ds2.flush() != none { panic("post-delete flush failed") }
     ds2.close()
 
-    // Reopen and verify entity deletion stuck while Chunk and Poi survived.
+    // Reopen and verify entity + POI deletions stuck while Chunk survived.
     var ds3 = DimensionStore.new(root, true, false, 16)
     if ds3.open(StoreId { world: String("world"), dimension: String("minecraft:overworld") }) != none { panic("reopen 3 failed") }
     match ds3.load(RecordKind.Entities, 3, 5) { InstanceRead.Absent => {}, _ => panic("deleted entity revived") }
+    match ds3.load(RecordKind.Poi, 3, 5) { InstanceRead.Absent => {}, _ => panic("deleted poi revived") }
     match ds3.load(RecordKind.Chunk, 0, 0) { InstanceRead.Present(_) => {}, _ => panic("chunk lost after refused delete") }
-    match ds3.load(RecordKind.Poi, 3, 5) { InstanceRead.Present(_) => {}, _ => panic("poi lost after refused delete") }
     ds3.close()
 
     // Dual-slot corruption must report InstanceRead.Corrupt, never Absent.
