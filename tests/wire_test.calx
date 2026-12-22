@@ -533,10 +533,82 @@ fn test_cow_hole_reuse_and_auto_compaction() {
     println("wire_test: COW hole reuse (gen2={size_after_2}B, gen25={size_after_25}B) + auto-compaction ({peak_size}B -> {shrunk_size}B) OK")
 }
 
+fn test_multi_region_pregen_wal_bounded_flush_and_recovery() {
+    let dir = fresh_dir("pregen-wal")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+    let world = make_rev(9)
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 1), true) == [0u8, 1, 0, 0, 0])
+
+    // Write 16 distinct regions (simulating /pregen burst), then Flush once.
+    // Bounded checkpointing checkpoints <= 3 new regions per Flush while wal.bin
+    // makes all 16 regions durable in 1 single fsync.
+    var seq = 0u64
+    for rx in 0i32..4 {
+        for rz in 0i32..4 {
+            seq += 1
+            let cx = rx * 32 + 2
+            let cz = rz * 32 + 3
+            let rev = wire_section_revision(seq)
+            let snap = SectionEntry {
+                base: 0,
+                revision: seq,
+                snapshot: true,
+                sections: [(0u32, some([u8.wrap(seq); 64]))],
+                metadata: [(String("rx"), some([u8.wrap(rx), u8.wrap(rz)]))],
+            }.encode()!
+            assert_accepted(handle_wire_request(fs, enc_save_sections(cx, cz, seq, none, rev, true, snap), true), rev)
+        }
+    }
+    let fl1 = handle_wire_request(fs, enc_flush(seq), true)
+    assert(fl1.len() == 9 and fl1[0] == 0 and u64_le(fl1, 1) == seq)
+    // wal.bin must still hold committed frames because 13 regions remain to checkpoint.
+    let wal_after_1 = fs.size(String("wal.bin"))!
+    assert(wal_after_1 > 16)
+
+    // Simulate hard crash immediately after Flush 1 (before remaining 13 regions checkpointed!)
+    // and restart via Open: WAL replay must recover ALL 16 regions!
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 2), true) == [0u8, 1, 0, 0, 0])
+    var check_seq = 0u64
+    for rx in 0i32..4 {
+        for rz in 0i32..4 {
+            check_seq += 1
+            let cx = rx * 32 + 2
+            let cz = rz * 32 + 3
+            let got = handle_wire_request(fs, enc_read_sections(cx, cz), true)
+            assert(got[0] == 0 and got[1..17] == wire_section_revision(check_seq)[..])
+        }
+    }
+
+    // Subsequent flushes drain the remaining regions into .cnr files and reset wal.bin to 16 B.
+    for step in 1u64..8 {
+        let fl = handle_wire_request(fs, enc_flush(seq + step), true)
+        assert(fl.len() == 9 and fl[0] == 0 and u64_le(fl, 1) == seq + step)
+    }
+    let wal_drained = fs.size(String("wal.bin"))!
+    assert(wal_drained == 16)
+
+    // Restart again after full drain: all 16 regions read straight from durable .cnr files.
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 3), true) == [0u8, 1, 0, 0, 0])
+    var check2 = 0u64
+    for rx in 0i32..4 {
+        for rz in 0i32..4 {
+            check2 += 1
+            let cx = rx * 32 + 2
+            let cz = rz * 32 + 3
+            let got = handle_wire_request(fs, enc_read_sections(cx, cz), true)
+            assert(got[0] == 0 and got[1..17] == wire_section_revision(check2)[..])
+        }
+    }
+
+    remove_dir_all(dir)!
+    println("wire_test: 16-region pregen WAL bounded flush + crash replay + drain OK (wal={wal_after_1}B -> {wal_drained}B)")
+}
+
 fn main() {
     test_open_whole_nbt_tombstones_scan_and_compaction()
     test_section_deltas_and_folding()
     test_crash_torn_root_and_corrupt_extent()
     test_cow_hole_reuse_and_auto_compaction()
+    test_multi_region_pregen_wal_bounded_flush_and_recovery()
     println("ALL wire_test checks PASSED")
 }

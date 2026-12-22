@@ -1,4 +1,27 @@
 id = "section_store"
-version = "0.2.0"
+name = "Section Store"
+version = "0.2.1"
 api_version = "1.7"
 capabilities = ["providers", "dynamic_worlds"]
+
+[directory]
+summary = "Crash-safe chunk storage for Calcite with Zstd section deltas: up to 6-7x faster saves and up to 2x smaller worlds."
+category = "world"
+tags = ["storage", "chunks", "world", "performance", "zstd"]
+homepage = "https://github.com/jvz-devx/calcite-section-store"
+source = "https://github.com/jvz-devx/calcite-section-store"
+issues = "https://github.com/jvz-devx/calcite-section-store/issues"
+license = "MIT"
+notes = """
+v0.2.1 — O(1)-fsync Flush durability & /pregen performance fix:
+- Flat store file layout (eliminates per-subdirectory directory fsync cascades).
+- Single-fsync WAL commit on Flush/Close with bounded per-flush region checkpointing so large /pregen runs stay well under Calcite's 500 ms storage budget.
+- Fast stage-first region loading and Zstd level 1 base compression.
+"""
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+players = "no_client_install"

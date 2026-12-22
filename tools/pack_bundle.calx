@@ -1,0 +1,66 @@
+// Packs a staging directory into a canonical `.calcite` archive matching `calcite --pack-plugin`
+// (sorted relative paths, no directory entries, std.zip.Writer defaults: 1980-01-01, mode 0o644).
+module pack_bundle
+
+import std.env.{args}
+import std.fs.{Kind, kind, list, read, write}
+import std.path.{join}
+import std.zip.{Writer}
+
+fn gather(dir: String, prefix: String, out: mut List<String>) {
+    let entries = match list(dir.copy()) {
+        ok(xs) => xs,
+        err(e) => {
+            println("pack_bundle: list {dir} failed: {e}")
+            return
+        },
+    }
+    for name in entries {
+        if name.starts_with(".") {
+            continue
+        }
+        let disk = join(dir.copy(), name.copy())
+        let rel = if prefix.is_empty() { name.copy() } else { "{prefix}/{name}" }
+        match kind(disk.copy()) {
+            ok(some(Kind.Dir)) => gather(disk, rel, mut out),
+            ok(some(Kind.File)) => out.push(rel),
+            _ => {},
+        }
+    }
+}
+
+pub fn main() {
+    let argv = args()
+    if argv.len() < 2 {
+        println("usage: calx tools/pack_bundle.calx <stage_dir> <out_archive>")
+        return
+    }
+    let stage = argv[0].copy()
+    let out_path = argv[1].copy()
+    var names = List<String>()
+    gather(stage.copy(), String(""), mut names)
+    names.sort()
+
+    var w = Writer.new()
+    for rel in names {
+        var disk = stage.copy()
+        for part in rel.split("/") {
+            disk = join(disk, part)
+        }
+        let data = match read(disk.copy()) {
+            ok(b) => b,
+            err(e) => {
+                println("pack_bundle: read {disk} failed: {e}")
+                return
+            },
+        }
+        w.add(rel.copy(), data)
+    }
+    let archive = w.finish()
+    match write(out_path.copy(), archive) {
+        ok => {},
+        err(e) => {
+            println("pack_bundle: write {out_path} failed: {e}")
+        },
+    }
+}

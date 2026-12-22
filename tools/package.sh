@@ -5,41 +5,37 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 mkdir -p dist
-calx build --plugin --release section_store.calx -o dist/libsection_store.so
+calx build --plugin --plugin-interrupt --safe-only --cpu x86-64-v2 --release section_store.calx -o dist/libsection_store.so
 
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/native"
+STAGE_PARENT="$(mktemp -d)"
+trap 'rm -rf "$STAGE_PARENT"' EXIT
+STAGE="$STAGE_PARENT/section_store"
+mkdir -p "$STAGE/native" "$STAGE/assets"
 cp plugin.toml "$STAGE/plugin.toml"
 cp dist/libsection_store.so "$STAGE/native/linux-x64.so"
+if [ -f assets/description.md ]; then
+    cp assets/description.md "$STAGE/assets/description.md"
+fi
 
 ARCHIVE="$ROOT/dist/section_store.calcite"
 rm -f "$ARCHIVE"
 
-if command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
-    (cd "$STAGE" && zip -q "$ARCHIVE" plugin.toml native/linux-x64.so)
+if [ -n "${CALCITE_BIN:-}" ] && [ -x "$CALCITE_BIN" ]; then
+    "$CALCITE_BIN" --pack-plugin "$STAGE"
+    mv "$STAGE_PARENT/section_store.calcite" "$ARCHIVE"
+elif command -v calcite >/dev/null 2>&1; then
+    calcite --pack-plugin "$STAGE"
+    mv "$STAGE_PARENT/section_store.calcite" "$ARCHIVE"
+else
+    calx tools/pack_bundle.calx "$STAGE" "$ARCHIVE"
+fi
+
+if command -v unzip >/dev/null 2>&1; then
     unzip -t "$ARCHIVE"
     echo "=== Archive contents ==="
     unzip -Z1 "$ARCHIVE"
     echo "=== plugin.toml ==="
     unzip -p "$ARCHIVE" plugin.toml
-else
-    python3 - "$STAGE" "$ARCHIVE" <<'PY'
-import os, sys, zipfile
-stage, archive = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    zf.write(os.path.join(stage, "plugin.toml"), "plugin.toml")
-    zf.write(os.path.join(stage, "native/linux-x64.so"), "native/linux-x64.so")
-with zipfile.ZipFile(archive, "r") as zf:
-    bad = zf.testzip()
-    if bad is not None:
-        raise SystemExit(f"corrupt zip member: {bad}")
-    print("=== Archive contents ===")
-    for name in zf.namelist():
-        print(name)
-    print("=== plugin.toml ===")
-    print(zf.read("plugin.toml").decode("utf-8"), end="")
-PY
 fi
 
 echo "Built: $ARCHIVE ($(stat -c%s "$ARCHIVE") bytes)"
