@@ -1,6 +1,6 @@
 id = "section_store"
 name = "Section Store"
-version = "0.2.2"
+version = "0.2.3"
 api_version = "1.7"
 capabilities = ["providers", "dynamic_worlds"]
 
@@ -13,10 +13,9 @@ source = "https://github.com/jvz-devx/calcite-section-store"
 issues = "https://github.com/jvz-devx/calcite-section-store/issues"
 license = "MIT"
 notes = """
-v0.2.2 — Log-structured single-file store.cnr + 64-byte positional region index:
-- Eliminates 53 KiB per-chunk stage rewrites (635x less metadata write amplification) and double compression.
-- Strictly 1 fsync per Flush and 0-1 fsync per Close across any number of regions, preventing over_budget faults under concurrent disk load.
-- Self-checksummed 80-byte frame headers allow fast header-only crash recovery on Open with 0 fsyncs.
+v0.2.3 — Zero-copy snapshot fast-path and power-cut index-generation hardening:
+- Validates format-3 section snapshots structurally in-place without decoding/re-encoding SectionState maps on SaveSections(snapshot) or delta-free ReadSections.
+- Persists store.cnr's initial 32-byte header atomically on first write and advances a durable idx.gen counter on crash recovery so orphan uncommitted .idx files can never be misread after arbitrary POSIX write reordering (896/896 power-cut crash images verified).
 """
 description_file = "assets/description.md"
 

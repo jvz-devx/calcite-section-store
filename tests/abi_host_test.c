@@ -499,12 +499,12 @@ int main(int argc, char** argv) {
     uint64_t claim = 1;
     uint64_t ctx = 2;
 
-    /* 1. Wire-v1 Open negotiates SectionDeltas ([0, 1, 0, 0, 0]), probes commit.sec, and writes store.state with zero fsyncs. */
+    /* 1. Wire-v1 Open negotiates SectionDeltas ([0, 1, 0, 0, 0]) and probes commit.sec with zero writes and zero fsyncs. */
     uint8_t req[512];
     size_t len = build_open_req(req, "minecraft:overworld", 3u, state.active_store_handle);
     state.input = req; state.input_len = len;
     assert(p_call(ctx++, CALCITE_V1_CALL_KIND_PROVIDER, claim, (uint32_t)len) == CALCITE_V1_STATUS_OK);
-    assert(state.file_write_at_count >= 1);
+    assert(state.file_write_at_count == 0);
     assert(state.file_sync_count == 0);
     assert(state.file_replace_count == 0);
     assert(state.output_len == 5 && state.output[0] == 0 && state.output[1] == 1);
@@ -538,14 +538,15 @@ int main(int argc, char** argv) {
     assert(get_u32_le(state.output + 17) == sizeof(payload) - 1);
     assert(memcmp(state.output + 21, payload, sizeof(payload) - 1) == 0);
 
-    /* 5. Wire-v1 Flush(seq=7) -> Durable(7) with strictly 1 fsync and 0 replaces. */
+    /* 5. Wire-v1 Flush(seq=7) -> Durable(7) with strictly 1 fsync and 0 replaces during Flush. */
+    int replaces_before_flush = state.file_replace_count;
     len = build_flush_req(req, 7u);
     state.input = req; state.input_len = len;
     assert(p_call(ctx++, CALCITE_V1_CALL_KIND_PROVIDER, claim, (uint32_t)len) == CALCITE_V1_STATUS_OK);
     assert(state.output_len == 9 && state.output[0] == 0);
     assert(get_u64_le(state.output + 1) == 7u);
     assert(state.file_sync_count == 1);
-    assert(state.file_replace_count == 0);
+    assert(state.file_replace_count == replaces_before_flush);
 
     /* 6. Wire-v1 Presence(kind=0, rx=0, rz=-1) -> bit set for slot(3, -2) = 3 + 30*32 = 963. */
     len = build_presence_req(req, 0, 0, -1);

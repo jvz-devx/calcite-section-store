@@ -204,6 +204,57 @@ pub fn read_section_state(bytes: own List<u8>) -> SectionState ! String {
     return state
 }
 
+/// Zero-copy structural validator for an encoded snapshot `SectionEntry`.
+/// Mirrors `decode_section_entry(..., true)` + `validate()` + `MAX_SECTION_PAYLOAD`
+/// without copying section/metadata payloads or building `SectionState` maps.
+/// Returns `(base, revision)`.
+pub fn validate_snapshot_wire(bytes: List<u8>) -> (u64, u64) ! String {
+    if bytes.len() < 24 { fail String("truncated section revisions") }
+    if bytes.len() > MAX_SECTION_PAYLOAD { fail String("section snapshot is too large") }
+    let base = u64_le(bytes, 0)
+    let revision = u64_le(bytes, 8)
+    if revision <= base { fail String("invalid section revisions") }
+    var at = 16usize
+    let sections = u32_le(bytes, at)
+    at += 4
+    var slots = Set<u32>()
+    for _ in 0..sections {
+        if bytes.len() - at < 8 { fail String("truncated section word") }
+        let slot = u32_le(bytes, at)
+        let size = u32_le(bytes, at + 4)
+        at += 8
+        if slots.contains(slot) { fail String("duplicate section slot") }
+        slots.insert(slot)
+        if size == CLEAR { fail String("a section snapshot cannot contain clears") }
+        if usize(size) > bytes.len() - at { fail String("truncated section value") }
+        at += usize(size)
+    }
+    if bytes.len() - at < 4 { fail String("truncated section word") }
+    let fields = u32_le(bytes, at)
+    at += 4
+    var names = Set<String>()
+    for _ in 0..fields {
+        if bytes.len() - at < 4 { fail String("truncated section word") }
+        let klen = u32_le(bytes, at)
+        at += 4
+        if klen == CLEAR { fail String("a metadata key cannot be cleared") }
+        if klen == 0 { fail String("invalid or duplicate metadata key") }
+        if usize(klen) > bytes.len() - at { fail String("truncated section value") }
+        let key = String.from_utf8(bytes[at..at + usize(klen)].copy()) else fail String("a metadata key is not UTF-8")
+        at += usize(klen)
+        if names.contains(key) { fail String("invalid or duplicate metadata key") }
+        names.insert(key)
+        if bytes.len() - at < 4 { fail String("truncated section word") }
+        let vlen = u32_le(bytes, at)
+        at += 4
+        if vlen == CLEAR { fail String("a section snapshot cannot contain clears") }
+        if usize(vlen) > bytes.len() - at { fail String("truncated section value") }
+        at += usize(vlen)
+    }
+    if at != bytes.len() { fail String("trailing bytes in section entry") }
+    return (base, revision)
+}
+
 impl SectionState {
     pub fn encode_snapshot(self) -> List<u8> ! String {
         let revision = if self.revision == 0 { 1u64 } else { self.revision }

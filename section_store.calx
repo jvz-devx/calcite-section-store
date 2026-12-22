@@ -45,7 +45,7 @@ fn on_load(ctx: u64) -> i32 {
         return status
     }
     _ = registration.set(0u32, i64.wrap(handle))
-    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.2.2 loaded (wire-v1, format={CNR_FORMAT_VERSION}, log-store=true, section-deltas=true)")
+    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.2.3 loaded (wire-v1, format={CNR_FORMAT_VERSION}, log-store=true, section-deltas=true)")
     return STATUS_OK
 }
 
