@@ -22,6 +22,7 @@ import src.wire.{
     OP_READ,
     OP_READ_SECTIONS,
     OP_SAVE,
+    OP_SAVE_BATCH,
     OP_SAVE_SECTIONS,
     OP_SCAN,
     WIRE_VERSION,
@@ -281,6 +282,9 @@ impl StoreFs for FaultFs {
             }
         }
         s.sync_count += 1
+        if s.record_points {
+            s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
+        }
         self.put(s)
     }
 }
@@ -394,6 +398,30 @@ fn enc_save(kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, pay
     put_rev(mut out, next)
     put_blob(mut out, payload)
     return out
+}
+
+fn enc_batch_header(count: usize) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SAVE_BATCH)
+    put_u32_le(mut out, u32.wrap(count))
+    return out
+}
+
+fn put_batch_save(out: mut List<u8>, kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, payload: List<u8>) {
+    out.push(3u8)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base {
+        out.push(1u8)
+        put_rev(mut out, b)
+    } else {
+        out.push(0u8)
+    }
+    put_rev(mut out, next)
+    put_blob(mut out, payload)
 }
 
 fn enc_delete(kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16) -> List<u8> {
@@ -680,6 +708,75 @@ fn eager() -> Compaction {
     return Compaction { min_dead: 2000, step_every: 1, step_bytes: 2500, last_bytes: 1200 }
 }
 
+/// A batch and its Flush share one commit boundary. Every recorded write/sync point is
+/// reopened under dropped, reordered, torn and zero-filled pending writes. A cut may see
+/// none of the batch before the log sync, but never a subset; after the successful sync it
+/// must see all of it.
+fn test_batch_commit_power_cuts() {
+    let fs = FaultFs.new(true)
+    assert(handle_wire_request(fs, enc_open(1), true) == [0u8, 1, 0, 0, 0])
+    assert(handle_wire_request(fs, enc_flush(0), true)[0] == 0)
+    var baseline = fs.take()
+    let syncs_before = baseline.sync_count
+    let writes_before = baseline.write_count
+    baseline.crash_points.clear()
+    fs.put(baseline)
+
+    var batch = enc_batch_header(4)
+    for i in 0i32..4 {
+        put_batch_save(mut batch, 1, 900 + i, -3, u64.wrap(i + 1), none, wire_section_revision(u64.wrap(i + 1)), [u8.wrap(i), 0xD4u8])
+    }
+    let saved = handle_wire_request(fs, batch, true, true)
+    assert(saved.len() == 5 + 4 * 17 and saved[0] == 0 and u32_le(saved, 1) == 4)
+    let after_batch = fs.take()
+    assert(after_batch.sync_count == syncs_before)
+    fs.put(after_batch)
+    for i in 0usize..4 {
+        let at = 5 + i * 17
+        assert(saved[at] == 0 and saved[at + 1..at + 17] == wire_section_revision(u64(i + 1))[..])
+    }
+    let flushed = handle_wire_request(fs, enc_flush(4), true)
+    assert(flushed.len() == 9 and flushed[0] == 0 and u64_le(flushed, 1) == 4)
+
+    let state = fs.take()
+    assert(state.sync_count == syncs_before + 1)
+    let final_disk = clone_files(state.durable)
+    let points = state.crash_points.copy()
+    let writes_after = state.write_count
+    fs.put(state)
+    assert(points.len() >= 4)
+    assert(u64(points.len()) == writes_after - writes_before + 2u64)
+
+    var images = 0usize
+    var seed = 0xA751u64
+    for point in points {
+        for mode in 0u64..4 {
+            seed = next_rand(mut seed)
+            let image = build_crash_image(point.0, point.1, mode, mut seed)
+            let cut = FaultFs.from_durable(image)
+            assert(handle_wire_request(cut, enc_open(u64(images + 2)), true) == [0u8, 1, 0, 0, 0])
+            var present = 0usize
+            for i in 0i32..4 {
+                let got = handle_wire_request(cut, enc_read(1, 900 + i, -3), true)
+                if got[0] == 1 { continue }
+                assert(got[0] == 0 and got[1..17] == wire_section_revision(u64.wrap(i + 1))[..])
+                assert(got[21..] == [u8.wrap(i), 0xD4u8])
+                present += 1
+            }
+            assert(present == 0 or present == 4)
+            images += 1
+        }
+    }
+
+    let durable = FaultFs.from_durable(final_disk)
+    assert(handle_wire_request(durable, enc_open(1000), true) == [0u8, 1, 0, 0, 0])
+    for i in 0i32..4 {
+        let got = handle_wire_request(durable, enc_read(1, 900 + i, -3), true)
+        assert(got[0] == 0 and got[21..] == [u8.wrap(i), 0xD4u8])
+    }
+    println("vfs_fault_test: {images} batch write/sync cut images reopened with 0 or all 4 records")
+}
+
 /// Lets each file operation of compaction fail in turn, in a store that keeps running. Whatever
 /// fails, every record has to stay readable, before and after the next Open.
 fn run_fault_campaign() {
@@ -739,6 +836,7 @@ fn run_fault_campaign() {
 }
 
 fn main() {
+    test_batch_commit_power_cuts()
     run_power_cut_campaign(Compaction {}, 12, 0)
     run_power_cut_campaign(eager(), 24, 3)
     run_fault_campaign()

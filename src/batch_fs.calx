@@ -65,6 +65,9 @@ impl BatchFs {
     /// Writes what the batch changed. The log goes first and the state after it: the index may
     /// then name a record only once the log has it and the next save goes behind it. Where one of
     /// these fails, the records the index already names are saved, and the others weren't.
+    /// These writes are not the durability point. Flush syncs the log after appending its commit
+    /// frame. Open rebuilds state and indexes from that log whenever their saved size does not
+    /// match, so a cut before or after that sync cannot leave a mixed batch visible.
     pub fn commit(self) ! VfsError {
         let p = self.take()
         self.put(Pending {})

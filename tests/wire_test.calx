@@ -3,7 +3,7 @@
 /// Run with `CALX_LEAKS=1 calx run tests/wire_test.calx`.
 module tests.wire_test
 
-import std.bytes.{i32_le, put_i32_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.bytes.{from_hex, i32_le, put_i32_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.fs.{make_dir_all, open, remove_dir_all, temp_dir}
 import std.random.{Random}
 import src.cnr_vfs.{
@@ -24,6 +24,7 @@ import src.wire.{
     OP_READ,
     OP_READ_SECTIONS,
     OP_SAVE,
+    OP_SAVE_BATCH,
     OP_SAVE_SECTIONS,
     OP_SCAN,
     WIRE_VERSION,
@@ -175,6 +176,42 @@ fn enc_save_sections(cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, snap
     out.push(if snapshot { 1u8 } else { 0u8 })
     put_blob(mut out, payload)
     return out
+}
+
+fn enc_batch_header(count: usize) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, WIRE_VERSION)
+    put_u32_le(mut out, OP_SAVE_BATCH)
+    put_u32_le(mut out, u32.wrap(count))
+    return out
+}
+
+fn put_batch_save(out: mut List<u8>, kind: u8, cx: i32, cz: i32, seq: u64, base: Rev16?, next: Rev16, payload: List<u8>) {
+    out.push(3u8)
+    out.push(kind)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    if let b = base {
+        out.push(1u8)
+        put_rev(mut out, b)
+    } else {
+        out.push(0u8)
+    }
+    put_rev(mut out, next)
+    put_blob(mut out, payload)
+}
+
+fn put_batch_sections(out: mut List<u8>, cx: i32, cz: i32, seq: u64, next: Rev16, payload: List<u8>) {
+    out.push(9u8)
+    out.push(0u8)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, cz)
+    put_u64_le(mut out, seq)
+    out.push(0u8)
+    put_rev(mut out, next)
+    out.push(1u8)
+    put_blob(mut out, payload)
 }
 
 fn put_nbt_key(out: mut List<u8>, tag: u8, name: str) {
@@ -330,8 +367,8 @@ fn test_section_deltas_and_folding() {
 
     assert_accepted(handle_wire_request(fs, enc_save_sections(7, -3, 1, none, rev1, true, snap1.copy()), true), rev1)
 
-    // Apply 10 incremental single-section deltas (rev 2..11), exercising both
-    // delta-chain fast path (rev 2..9) and automatic base fold (rev 10+).
+    // Apply 10 incremental single-section deltas (rev 2..11), exercising bounded
+    // raw-change chains and automatic base folds after four changes.
     var expected = s1.copy()
     for step in 2u64..12 {
         let prev = step - 1
@@ -605,6 +642,37 @@ fn test_reads_and_extends_a_delta_chain_of_0_2_3() {
     println("wire_test: delta chains of 0.2.3 are read, compacted and extended OK")
 }
 
+/// A store.cnr produced by the 0.2.4 code at aebf017: snapshot revision 1, a
+/// KIND_SEC_PATCH revision 2, and a flushed commit frame. Keep it literal so changes to the
+/// current writer cannot silently change what this compatibility test covers.
+const STORE_0_2_4: str = "434e52340300000001000000000000000000000000000000f1145573462cba5d435245430100000000000000000201000000000000000000010000000000000000000000000000000000000000000000220000007eef7bb694c25ebf220000007eef7bb694c25ebf3a5acf6dae5f85360128b52ffd2060c50000700001000100400000003100000000041000947ae081191b4352454301000000000000000002010000000000000000000200000000000000000000000000000000000000000000002200000063a4a7395ec25e212200000063a4a7395ec25e21ea1914f01c1c6e740128b52ffd2060c50000700002000100400000003200000000041000947ae081191b43434d5401000000000000000200000000000000000000008eb312c54b6d338c"
+
+fn test_reads_and_extends_a_store_from_0_2_4() {
+    let dir = fresh_dir("0.2.4")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+    let fixture = from_hex(String(STORE_0_2_4)) else panic("invalid 0.2.4 fixture hex")
+    fs.replace(String("store.cnr"), fixture)!
+    let world = make_rev(73)
+    let opened = handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 1), true)
+    assert(opened == [0u8, 1, 0, 0, 0])
+    let old = handle_wire_request(fs, enc_read_sections(0, 0), true)
+    assert(old[0] == 0 and old[1..17] == wire_section_revision(2)[..])
+    var expected = SectionState { revision: 2 }
+    expected.sections.insert(0, [0x32u8; 64])
+    assert(read_section_state(old[21..].copy())! == expected)
+
+    let entry = SectionEntry { base: 2, revision: 3, snapshot: false, sections: [(0u32, some([0x33u8; 64]))], metadata: [] }
+    assert_accepted(handle_wire_request(fs, enc_save_sections(0, 0, 3, some(wire_section_revision(2)), wire_section_revision(3), false, entry.encode()!), true), wire_section_revision(3))
+    _ = expected.apply(entry)!
+    assert(read_section_state(handle_wire_request(fs, enc_read_sections(0, 0), true)[21..].copy())! == expected)
+    let flushed = handle_wire_request(fs, enc_flush(3), true)
+    assert(flushed.len() == 9 and flushed[0] == 0 and u64_le(flushed, 1) == 3)
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 2), true) == [0u8, 1, 0, 0, 0])
+    assert(read_section_state(handle_wire_request(fs, enc_read_sections(0, 0), true)[21..].copy())! == expected)
+    remove_dir_all(dir)!
+    println("wire_test: 0.2.4 snapshot and KIND_SEC_PATCH fixture opens, reads and extends OK")
+}
+
 /// One changed byte in a section may not cost the section, let alone the chunk.
 fn test_a_small_edit_appends_a_small_patch() {
     let dir = fresh_dir("patch")
@@ -639,8 +707,102 @@ fn test_a_small_edit_appends_a_small_patch() {
     println("wire_test: 40 one-byte edits of a {start} B chunk appended {grown} B OK")
 }
 
+fn test_save_batches() {
+    let dir = fresh_dir("batch")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+    let world = make_rev(81)
+    assert(handle_wire_request(fs, enc_open(world, String("minecraft:overworld"), CNR_FORMAT_VERSION, 1), true, true) == [0u8, 3, 0, 0, 0])
+
+    // The host caps a call at 512 items. Two full calls cover the 1,024-chunk target
+    // while leaving a single Flush for the whole save.
+    for batch in 0i32..2 {
+        let req = enc_batch_header(512)
+        var wire = req
+        for i in 0i32..512 {
+            let index = batch * 512 + i
+            let revision = u64.wrap(index + 1)
+            let payload = SectionEntry {
+                base: 0,
+                revision: revision,
+                snapshot: true,
+                sections: [(0u32, some([u8.wrap(index), 0xA5u8]))],
+                metadata: [],
+            }.encode()!
+            put_batch_sections(mut wire, 1000 + index, 7, revision, wire_section_revision(revision), payload)
+        }
+        let got = handle_wire_request(fs, wire, true, true)
+        assert(got.len() == 5 + 512 * 17 and got[0] == 0 and u32_le(got, 1) == 512)
+        var at = 5usize
+        for i in 0i32..512 {
+            let index = batch * 512 + i
+            assert_accepted(got[at..at + 17].copy(), wire_section_revision(u64.wrap(index + 1)))
+            at += 17
+        }
+    }
+    let flush_1024 = handle_wire_request(fs, enc_flush(1024), true)
+    assert(flush_1024.len() == 9 and flush_1024[0] == 0 and u64_le(flush_1024, 1) == 1024)
+    for i in 0i32..1024 {
+        let got = handle_wire_request(fs, enc_read_sections(1000 + i, 7), true)
+        assert(got[0] == 0 and u64_le(got, 1) == u64.wrap(i + 1))
+        var expected = SectionState { revision: u64.wrap(i + 1) }
+        expected.sections.insert(0, [u8.wrap(i), 0xA5u8])
+        assert(read_section_state(got[21..].copy())! == expected)
+    }
+
+    // A conflict in the middle must not prevent later valid items from being saved.
+    let old: List<u8> = [0xE0u8, 0x11u8]
+    let old_rev = make_rev(201)
+    assert_accepted(handle_wire_request(fs, enc_save(1, 2000, 0, 2000, none, old_rev, old), true), old_rev)
+    var middle = enc_batch_header(3)
+    put_batch_save(mut middle, 1, 2001, 0, 2001, none, wire_section_revision(2001), [1u8])
+    put_batch_save(mut middle, 1, 2000, 0, 2002, none, make_rev(202), [2u8])
+    put_batch_save(mut middle, 1, 2003, 0, 2003, none, wire_section_revision(2003), [3u8])
+    let mr = handle_wire_request(fs, middle, true, true)
+    assert(mr.len() == 5 + 17 + 1 + 17 and mr[0] == 0 and u32_le(mr, 1) == 3)
+    assert_accepted(mr[5..22].copy(), wire_section_revision(2001))
+    assert(mr[22] == 4)
+    assert_accepted(mr[23..40].copy(), wire_section_revision(2003))
+
+    // Every duplicate key conflicts, while an unrelated sibling still succeeds.
+    var duplicate = enc_batch_header(3)
+    put_batch_save(mut duplicate, 1, 2010, 0, 2010, none, wire_section_revision(2010), [10u8])
+    put_batch_save(mut duplicate, 1, 2010, 0, 2011, none, wire_section_revision(2011), [11u8])
+    put_batch_save(mut duplicate, 1, 2012, 0, 2012, none, wire_section_revision(2012), [12u8])
+    let dr = handle_wire_request(fs, duplicate, true, true)
+    assert(dr.len() == 5 + 1 + 1 + 17 and dr[0] == 0 and u32_le(dr, 1) == 3)
+    assert(dr[5] == 4 and dr[6] == 4)
+    assert_accepted(dr[7..24].copy(), wire_section_revision(2012))
+    let flush_2012 = handle_wire_request(fs, enc_flush(2012), true)
+    assert(flush_2012.len() == 9 and flush_2012[0] == 0 and u64_le(flush_2012, 1) == 2012)
+    assert(handle_wire_request(fs, enc_read(1, 2000, 0), true)[21..] == old)
+    assert(handle_wire_request(fs, enc_read(1, 2001, 0), true)[21..] == [1u8])
+    assert(handle_wire_request(fs, enc_read(1, 2003, 0), true)[21..] == [3u8])
+    assert(handle_wire_request(fs, enc_read(1, 2010, 0), true) == [1u8])
+    assert(handle_wire_request(fs, enc_read(1, 2012, 0), true)[21..] == [12u8])
+
+    // The parser validates the whole request before applying any item. A declared payload
+    // larger than the remaining request rejects the batch without saving its valid prefix.
+    var oversized = enc_batch_header(2)
+    put_batch_save(mut oversized, 1, 2020, 0, 2020, none, wire_section_revision(2020), [20u8])
+    oversized.push(3u8)
+    oversized.push(1u8)
+    put_i32_le(mut oversized, 2021)
+    put_i32_le(mut oversized, 0)
+    put_u64_le(mut oversized, 2021)
+    oversized.push(0u8)
+    put_rev(mut oversized, wire_section_revision(2021))
+    put_u32_le(mut oversized, 16777217u32)
+    let rejected = handle_wire_request(fs, oversized, true, true)
+    assert(rejected[0] == 3)
+    assert(handle_wire_request(fs, enc_read(1, 2020, 0), true) == [1u8])
+
+    remove_dir_all(dir)!
+    println("wire_test: 1,024 records across two full batches, conflicts, duplicates and oversized payload rejection OK")
+}
+
 fn main() {
     test_reads_and_extends_a_delta_chain_of_0_2_3()
+    test_reads_and_extends_a_store_from_0_2_4()
     test_a_small_edit_appends_a_small_patch()
 
     test_open_whole_nbt_tombstones_scan_and_compaction()
@@ -648,5 +810,6 @@ fn main() {
     test_crash_torn_tail_and_corrupt_extent()
     test_log_compaction_and_tombstone_preservation()
     test_multi_region_pregen_1_fsync_flush_and_recovery()
+    test_save_batches()
     println("ALL wire_test checks PASSED")
 }
