@@ -319,6 +319,11 @@ fn parse_log_header(bytes: List<u8>) -> u64? {
     return some(u64_le(bytes, 8))
 }
 
+/// Makes the store's files where there are none yet, or fails as a save would.
+pub fn vfs_prepare(fs: dyn StoreFs) ! CnrError {
+    _ = try ensure_state(fs)
+}
+
 fn ensure_state(fs: dyn StoreFs) -> StoreState ! CnrError {
     if let s = try read_state(fs) {
         return s
@@ -1675,6 +1680,8 @@ const MAP_SLOT_SIZE: usize = 80
 const MAP_TABLE_SIZE: usize = 1024 * MAP_SLOT_SIZE
 // What looking through a region that needs no copying counts for in a step.
 const REGION_COST: u64 = 65536
+// The most a step copies, however much was saved since the last one.
+const MOST_PER_STEP: u64 = 25165824
 
 struct MapHead {
     old_gen: u64
@@ -1901,8 +1908,11 @@ fn copy_region(fs: dyn StoreFs, info: (StoreKind, i32, i32), index: usize, idx_g
 fn step_compaction(fs: dyn StoreFs, st: StoreState, head: own MapHead, tune: Compaction) ! CnrError {
     var h = head
     let regions = try read_region_list(fs, st.log_gen)
+    // A batch of saves can add more than a step copies, so a step also keeps ahead of those.
+    let grown = if h.next_at == 0 { 0u64 } else { (st.write_pos - h.next_at + tune.step_every) * 2 }
+    let room = if grown <= tune.step_bytes { tune.step_bytes } else if grown < MOST_PER_STEP { grown } else { MOST_PER_STEP }
     var spent = 0u64
-    while spent < tune.step_bytes {
+    while spent < room {
         if usize(h.at) >= regions.len() {
             h.at = 0
             h.passes += 1
@@ -1911,7 +1921,7 @@ fn step_compaction(fs: dyn StoreFs, st: StoreState, head: own MapHead, tune: Com
             break
         }
         let index = usize(h.at)
-        let (copied, done) = try copy_region(fs, regions[index], index, st.idx_gen, mut h, tune.step_bytes - spent)
+        let (copied, done) = try copy_region(fs, regions[index], index, st.idx_gen, mut h, room - spent)
         spent += copied + REGION_COST
         h.pass_bytes += copied
         if not done { break }

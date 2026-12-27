@@ -4,6 +4,7 @@
 module src.wire
 
 import std.bytes.{i32_le, put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import src.batch_fs.{BatchFs}
 import src.cnr_vfs.{
     CNR_FORMAT_VERSION,
     CnrError,
@@ -17,6 +18,7 @@ import src.cnr_vfs.{
     vfs_delete_record,
     vfs_flush,
     vfs_maintain,
+    vfs_prepare,
     vfs_presence,
     vfs_read_record,
     vfs_read_sections,
@@ -38,8 +40,14 @@ pub const OP_PRESENCE: u32 = 6
 pub const OP_SCAN: u32 = 7
 pub const OP_READ_SECTIONS: u32 = 8
 pub const OP_SAVE_SECTIONS: u32 = 9
+pub const OP_SAVE_BATCH: u32 = 10
+
+/// The first version of the plugin API whose host knows batches. An earlier one refuses to open a
+/// store that asks for them.
+pub const BATCH_ABI: u32 = (1 << 16) | 36
 
 const OPEN_SECTIONS_FLAG: u32 = 1
+const OPEN_BATCH_FLAG: u32 = 2
 
 const REPLY_OK: u8 = 0
 const REPLY_ABSENT: u8 = 1
@@ -70,9 +78,10 @@ pub fn reply_ok() -> List<u8> {
     return [REPLY_OK]
 }
 
-pub fn reply_section_deltas() -> List<u8> {
+fn reply_opened(sections: bool, batches: bool) -> List<u8> {
     var out: List<u8> = [REPLY_OK]
-    put_u32_le(mut out, OPEN_SECTIONS_FLAG)
+    let flags = (if sections { OPEN_SECTIONS_FLAG } else { 0u32 }) | (if batches { OPEN_BATCH_FLAG } else { 0u32 })
+    if flags != 0 { put_u32_le(mut out, flags) }
     return out
 }
 
@@ -158,7 +167,7 @@ pub fn open_request_handle(input: List<u8>) -> u64? {
 pub fn maintain_before(fs: dyn StoreFs, input: List<u8>, tune: Compaction) -> (bool, String)? {
     if input.len() < 8 or u32_le(input, 0) != WIRE_VERSION { return none }
     let op = u32_le(input, 4)
-    if op != OP_SAVE and op != OP_SAVE_SECTIONS and op != OP_DELETE and op != OP_CLOSE { return none }
+    if op != OP_SAVE and op != OP_SAVE_SECTIONS and op != OP_SAVE_BATCH and op != OP_DELETE and op != OP_CLOSE { return none }
     match vfs_maintain(fs, tune) {
         ok(none) => return none,
         ok(some(sizes)) => return some((false, "compacted store.cnr from {sizes.0 / 1000000} MB to {sizes.1 / 1000000} MB")),
@@ -177,10 +186,109 @@ pub fn maintain_before(fs: dyn StoreFs, input: List<u8>, tune: Compaction) -> (b
     }
 }
 
+struct BatchItem {
+    kind: StoreKind
+    cx: i32
+    cz: i32
+    base: Rev16?
+    next: Rev16
+    /// Where its payload is in the request.
+    op: u8
+    snapshot: bool = false
+    from: usize = 0
+    to: usize = 0
+}
+
+/// The items of a SaveBatch request, or none where it isn't one.
+fn batch_items(input: List<u8>) -> List<BatchItem>? {
+    if input.len() < 12 { return none }
+    var items = List<BatchItem>()
+    var at = 12usize
+    for _ in 0..usize(u32_le(input, 8)) {
+        // The operation, the record, a sequence number, and whether a base follows.
+        if input.len() - at < 19 { return none }
+        let op = input[at]
+        let kind = StoreKind.from_byte(input[at + 1]) else return none
+        let has_base = input[at + 18]
+        if has_base > 1 { return none }
+        var item = BatchItem { op: op, kind: kind, cx: i32_le(input, at + 2), cz: i32_le(input, at + 6), base: none, next: [0; 16] }
+        at += 19
+        if input.len() - at < (if has_base == 1 { 32usize } else { 16usize }) { return none }
+        if has_base == 1 {
+            item.base = some(rev_at(input, at))
+            at += 16
+        }
+        item.next = rev_at(input, at)
+        at += 16
+        if op == 9 {
+            if kind.byte() != 0 or at == input.len() or input[at] > 1 { return none }
+            item.snapshot = input[at] == 1
+            at += 1
+        } else if op != 3 and op != 4 {
+            return none
+        }
+        if op != 4 {
+            if input.len() - at < 4 { return none }
+            let len = usize(u32_le(input, at))
+            at += 4
+            if input.len() - at < len { return none }
+            item.from = at
+            item.to = at + len
+            at += len
+        }
+        items.push(item)
+    }
+    return if at == input.len() { some(items) } else { none }
+}
+
+fn save_item(fs: dyn StoreFs, item: BatchItem, payload: List<u8>) -> Rev16 ! CnrError {
+    if item.op == 3 { return try vfs_save_record(fs, item.kind, item.cx, item.cz, item.base, item.next, payload) }
+    if item.op == 4 { return try vfs_delete_record(fs, item.kind, item.cx, item.cz, item.base, item.next) }
+    return try vfs_save_sections(fs, item.cx, item.cz, item.base, item.next, item.snapshot, payload)
+}
+
+fn batch_key(item: BatchItem) -> (u8, i32, i32) {
+    return (item.kind.byte(), item.cx, item.cz)
+}
+
+/// Saves and deletes the records of a SaveBatch request, each with an answer of its own. The files
+/// are written once for all of them, and where that fails, none counts as saved: the host gives
+/// them again, and one that was saved after all is accepted as the same save.
+fn save_batch(fs: dyn StoreFs, input: List<u8>) -> List<u8> ! CnrError {
+    let items = batch_items(input) else return reply_failed(false, String("malformed SaveBatch request"))
+    var times = Map<(u8, i32, i32), u32>()
+    for item in items {
+        let key = batch_key(item)
+        times.insert(key, (times.get(key) ?? 0u32) + 1)
+    }
+    try vfs_prepare(fs)
+    let files = BatchFs.new(fs.copy())
+    var out: List<u8> = [REPLY_OK]
+    out.reserve(5 + items.len() * 17)
+    put_u32_le(mut out, u32.wrap(items.len()))
+    for item in items {
+        // Nothing says which of the two is the newer one.
+        if times[batch_key(item)] > 1 {
+            out.extend(reply_conflict())
+            continue
+        }
+        let payload = input[item.from..item.to].copy()
+        // An item's answer is coded as that of a request of its own.
+        match save_item(files, item, payload) {
+            ok(rev) => out.extend(reply_accepted(rev)),
+            err(e) => out.extend(encode_error(e)),
+        }
+    }
+    match files.commit() {
+        ok => return out,
+        err(e) => fail CnrError.Failed(e.is_transient(), "writing a batch: {e.message()}"),
+    }
+}
+
 /// Dispatches one Calcite wire-v1 storage request against `fs`.
 /// Never returns negative ABI faults for storage errors; all storage errors
 /// are encoded as `StorageReply` frames (`Corrupt`, `Failed`, `Conflict`).
-pub fn handle_wire_request(fs: dyn StoreFs, input: List<u8>, negotiate_sections: bool) -> List<u8> {
+pub fn handle_wire_request(fs: dyn StoreFs, input: List<u8>, negotiate_sections: bool, negotiate_batches: bool = false) -> List<u8> {
     if input.len() < 8 {
         return reply_failed(false, String("wire-v1 request shorter than 8 bytes"))
     }
@@ -202,7 +310,7 @@ pub fn handle_wire_request(fs: dyn StoreFs, input: List<u8>, negotiate_sections:
             return reply_failed(false, "unsupported storage format {format} (expected {CNR_FORMAT_VERSION})")
         }
         match verify_commit_file(fs) {
-            ok(_) => return if negotiate_sections { reply_section_deltas() } else { reply_ok() },
+            ok(_) => return reply_opened(negotiate_sections, negotiate_batches),
             err(e) => return encode_error(e),
         }
     }
@@ -343,6 +451,13 @@ pub fn handle_wire_request(fs: dyn StoreFs, input: List<u8>, negotiate_sections:
         let encoded = input[at + 21..].copy()
         return match vfs_save_sections(fs, cx, cz, base_rev, next_rev, snap_flag == 1, encoded) {
             ok(accepted) => reply_accepted(accepted),
+            err(e) => encode_error(e),
+        }
+    }
+
+    if op == OP_SAVE_BATCH {
+        return match save_batch(fs, input) {
+            ok(reply) => reply,
             err(e) => encode_error(e),
         }
     }

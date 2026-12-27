@@ -1,0 +1,201 @@
+/// The store's files as one batch of saves sees them. Writes stay in memory until `commit`, and
+/// reads see them, so the records of a batch go through the same code as single saves without
+/// each of them writing the log, its index and the state on its own.
+///
+/// Zero `std.fs`, zero `unsafe`.
+module src.batch_fs
+
+import src.vfs.{StoreFs, VfsError, write_range}
+
+const LOG: str = "store.cnr"
+const STATE: str = "store.state"
+const REGIONS: str = "regions.list"
+
+/// A small file, read whole the first time the batch needs any of it.
+struct Held {
+    there: bool
+    bytes: List<u8>
+    /// What the batch wrote of it, none where `from` is `to`.
+    from: usize = 0
+    to: usize = 0
+}
+
+struct Pending {
+    files: Map<String, Held> = Map<String, Held>()
+    /// What the batch appends to the log, from `tail_at`.
+    tail_at: u64 = 0
+    tail: List<u8> = List<u8>()
+}
+
+/// `pending` is a queue that holds one value, as `StoreFs` takes its files by value.
+pub struct BatchFs {
+    inner: dyn StoreFs
+    pending: Shared<Receiver<Pending>>
+}
+
+/// Puts `data` in `bytes` at `at`, with zeros up to there where it ends before it.
+fn overlay(bytes: mut List<u8>, at: usize, data: List<u8>) {
+    while bytes.len() < at { bytes.push(0u8) }
+    let shared = if bytes.len() - at < data.len() { bytes.len() - at } else { data.len() }
+    for i in 0..shared { bytes[at + i] = data[i] }
+    if shared < data.len() { bytes.extend(data[shared..]) }
+}
+
+fn write_held(fs: dyn StoreFs, name: String, held: Held) ! VfsError {
+    if held.from < held.to { try write_range(fs, name, u64(held.from), held.bytes[held.from..held.to].copy()) }
+}
+
+impl BatchFs {
+    pub fn new(inner: own dyn StoreFs) -> BatchFs {
+        let fs = BatchFs { inner: inner, pending: Shared(Receiver<Pending>()) }
+        fs.put(Pending {})
+        return fs
+    }
+
+    fn take(self) -> Pending {
+        var queue = self.pending.value.share()
+        return queue.next()!
+    }
+
+    fn put(self, p: own Pending) {
+        var queue = self.pending.value.sender()
+        queue.send(p)
+    }
+
+    /// Writes what the batch changed. The log goes first and the state after it: the index may
+    /// then name a record only once the log has it and the next save goes behind it. Where one of
+    /// these fails, the records the index already names are saved, and the others weren't.
+    pub fn commit(self) ! VfsError {
+        let p = self.take()
+        self.put(Pending {})
+        if not p.tail.is_empty() { try write_range(self.inner, String(LOG), p.tail_at, p.tail) }
+        for name in [STATE, REGIONS] {
+            if let held = p.files.find(String(name)) { try write_held(self.inner, String(name), held) }
+        }
+        for (name, held) in p.files {
+            if name == STATE or name == REGIONS { continue }
+            try write_held(self.inner, name.copy(), held)
+        }
+    }
+
+    fn held(self, p: mut Pending, name: String) ! VfsError {
+        if p.files.contains(name) { return }
+        let held = match self.inner.read(name.copy()) {
+            ok(bytes) => Held { there: true, bytes: bytes },
+            err(VfsError.NotFound) => Held { there: false, bytes: List<u8>() },
+            err(e) => fail e,
+        }
+        p.files.insert(name.copy(), held)
+    }
+
+    fn read_log(self, p: Pending, offset: u64, len: usize) -> List<u8> ! VfsError {
+        if p.tail.is_empty() or offset + u64(len) <= p.tail_at { return try self.inner.read_at(String(LOG), offset, len) }
+        var out = List<u8>()
+        var at = 0usize
+        if offset < p.tail_at {
+            out = try self.inner.read_at(String(LOG), offset, usize.wrap(p.tail_at - offset))
+        } else {
+            at = usize.wrap(offset - p.tail_at)
+        }
+        let left = len - out.len()
+        if at < p.tail.len() {
+            let end = if p.tail.len() - at < left { p.tail.len() } else { at + left }
+            out.extend(p.tail[at..end])
+        }
+        return out
+    }
+
+    fn read_part(self, p: mut Pending, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+        if name == LOG { return try self.read_log(p, offset, len) }
+        try self.held(mut p, name)
+        let held = p.files.find(name) else fail VfsError.NotFound
+        if not held.there { fail VfsError.NotFound }
+        if offset >= u64(held.bytes.len()) { return List<u8>() }
+        let from = usize.wrap(offset)
+        let end = if held.bytes.len() - from < len { held.bytes.len() } else { from + len }
+        return held.bytes[from..end].copy()
+    }
+
+    fn write_part(self, p: mut Pending, name: String, offset: u64, data: List<u8>) ! VfsError {
+        if name == LOG {
+            if p.tail.is_empty() { p.tail_at = offset }
+            if offset < p.tail_at or offset > p.tail_at + u64(p.tail.len()) { fail VfsError.BadArg }
+            overlay(mut p.tail, usize.wrap(offset - p.tail_at), data)
+            return
+        }
+        try self.held(mut p, name)
+        if let held = mut p.files.find(name) {
+            let from = usize.wrap(offset)
+            let to = from + data.len()
+            let was = held.bytes.len()
+            overlay(mut held.bytes, from, data)
+            held.there = true
+            let start = if was < from { was } else { from }
+            if held.from == held.to {
+                held.from = start
+                held.to = to
+            } else {
+                if start < held.from { held.from = start }
+                if to > held.to { held.to = to }
+            }
+        }
+    }
+}
+
+impl StoreFs for BatchFs {
+    fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+        var p = self.take()
+        match self.read_part(mut p, name, offset, len) {
+            ok(got) => {
+                self.put(p)
+                return got
+            },
+            err(e) => {
+                self.put(p)
+                fail e
+            },
+        }
+    }
+
+    fn write_at(self, name: String, offset: u64, data: List<u8>) ! VfsError {
+        var p = self.take()
+        match self.write_part(mut p, name, offset, data) {
+            ok => self.put(p),
+            err(e) => {
+                self.put(p)
+                fail e
+            },
+        }
+    }
+
+    // Saves need none of these. They work on the files as they are, once the batch so far is there.
+    fn read(self, name: String) -> List<u8> ! VfsError {
+        try self.commit()
+        return try self.inner.read(name)
+    }
+
+    fn replace(self, name: String, data: List<u8>) ! VfsError {
+        try self.commit()
+        try self.inner.replace(name, data)
+    }
+
+    fn size(self, name: String) -> u64 ! VfsError {
+        try self.commit()
+        return try self.inner.size(name)
+    }
+
+    fn rename(self, from: String, to: String) ! VfsError {
+        try self.commit()
+        try self.inner.rename(from, to)
+    }
+
+    fn remove(self, name: String) ! VfsError {
+        try self.commit()
+        try self.inner.remove(name)
+    }
+
+    fn sync(self, name: String) ! VfsError {
+        try self.commit()
+        try self.inner.sync(name)
+    }
+}

@@ -21,6 +21,7 @@ import std.registration
 import src.cnr_vfs.{CNR_FORMAT_VERSION, Compaction}
 import src.host_vfs.{HostFs}
 import src.wire.{
+    BATCH_ABI,
     OP_OPEN,
     WIRE_VERSION,
     handle_wire_request,
@@ -46,7 +47,7 @@ fn on_load(ctx: u64) -> i32 {
         return status
     }
     _ = registration.set(0u32, i64.wrap(handle))
-    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.2.4 loaded (wire-v1, format={CNR_FORMAT_VERSION}, log-store=true, section-deltas=true)")
+    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.2.5 loaded (wire-v1, format={CNR_FORMAT_VERSION}, log-store=true, section-deltas=true)")
     return STATUS_OK
 }
 
@@ -80,12 +81,14 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if op == OP_OPEN {
         let handle = open_request_handle(input) else return write_reply(ctx, reply_failed(false, String("malformed Open request")))
         let fs = HostFs { ctx: ctx, handle: handle }
-        let reply = handle_wire_request(fs, input, true)
+        var version = 0u32
+        let known = abi.abi_version(ctx, mut version) >= 0
+        let reply = handle_wire_request(fs, input, true, known and version >= BATCH_ABI)
         return write_reply(ctx, reply)
     }
 
     // All non-Open wire-v1 calls (Read, Save, Delete, Flush, Presence, Scan,
-    // ReadSections, SaveSections, Close) retrieve the live store handle via
+    // ReadSections, SaveSections, SaveBatch, Close) retrieve the live store handle via
     // `storage_current_handle` (ABI fn 248, API 1.7 / PR #1409) without any
     // cross-call mutable state or `unsafe` code.
     var handle = 0u64
