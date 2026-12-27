@@ -11,6 +11,14 @@ Built in pure safe Calx (`calx build --plugin --release`, `--safe-only` + `--fue
 - **Section deltas (CSDL v2 / CNB3):** Each chunk stores an immutable Zstd level 1 base plus at most one cumulative Zstd level `-1` (or uncompressed raw when `<= 243 B`, fitting in one 256-byte sector) patch containing only modified sections and changed root fields. Unchanged sections emit a 1-byte `OP_SAME`. Base cache hits skip all disk reads on save; warm reads stream directly into one pre-reserved output buffer with zero intermediate section copies.
 - **Lossless NBT:** Preserves unknown tags, key ordering, and custom data verbatim. Supports raw-NBT section mode (`mode = "nbt"`, default and fastest across the NBT plugin ABI) and binary-palette mode (`mode = "binary"`).
 
+## The plugin's store (`store.cnr`)
+
+The plugin keeps one append-only log per dimension, `store.cnr`, with an index file per region (the regions above belong to the offline library and CLI).
+
+- **Patches:** a changed chunk is appended as its newest snapshot, compressed with its base snapshot as the dictionary. Past half the base's size, the chunk gets a new base.
+- **Compaction:** once at least 16 MB and a third of the log is no longer used, what still is gets copied to a new log. Every 128 KB of saves copy about 4 MB, before a save and never inside a flush, and a rename puts the new log in place. While it runs, the disk holds both. An unfinished compaction starts over at the next start. If one fails, the store goes on without it until the next start, and `compact.failed` in the store's folder says why.
+- **Versions:** 0.2.4 reads what 0.2.3 wrote. 0.2.3 reports chunks that 0.2.4 patched as corrupt, so keep a backup to go back.
+
 ## Benchmarks
 
 6 rotating rounds (+ discarded warmup), 1,024 chunks, 4 workers, 5 edit cycles, `fsync` enabled on disk-backed ext4 (Linux x86_64, Calx `0.1.0-nightly.202612121502`). Median `[min, max]`:

@@ -11,7 +11,7 @@ import src.cnr_vfs.{
     Rev16,
     StoreKind,
     region_rel_path,
-    vfs_compact_region
+    vfs_compact_store
 }
 import src.local_vfs.{LocalFs}
 import src.section_delta.{SectionEntry, SectionState, read_section_state, wire_section_revision}
@@ -299,7 +299,7 @@ fn test_open_whole_nbt_tombstones_scan_and_compaction() {
     assert(scan_e.len() == 5 and scan_e[0] == 0 and u32_le(scan_e, 1) == 0)
 
     // Compaction preserves tombstones and live records.
-    _ = vfs_compact_region(fs, StoreKind.Entities, 0, 0)!
+    _ = vfs_compact_store(fs)!
     let tomb_after = handle_wire_request(fs, enc_read(1, 0, 0), true)
     assert(tomb_after.len() == 21 and tomb_after[0] == 0 and tomb_after[1..17] == er2[..] and u32_le(tomb_after, 17) == 0)
     // Stale base save after compaction still returns Conflict.
@@ -386,7 +386,7 @@ fn test_section_deltas_and_folding() {
     // Flush + compact + re-read!
     let fl = handle_wire_request(fs, enc_flush(11), true)
     assert(fl.len() == 9 and fl[0] == 0 and u64_le(fl, 1) == 11)
-    let reclaimed = vfs_compact_region(fs, StoreKind.Chunk, 0, -1)!
+    let reclaimed = vfs_compact_store(fs)!
     assert(reclaimed > 0)
     let r_after = handle_wire_request(fs, enc_read_sections(7, -3), true)
     assert(r_after == r_read)
@@ -493,7 +493,7 @@ fn test_log_compaction_and_tombstone_preservation() {
         assert_accepted(handle_wire_request(fs, enc_delete(1, idx, 0, seq, some(old_rev), del_rev), true), del_rev)
     }
     _ = handle_wire_request(fs, enc_flush(seq), true)
-    let reclaimed = vfs_compact_region(fs, StoreKind.Entities, 0, 0)!
+    let reclaimed = vfs_compact_store(fs)!
     let shrunk_size = fs.size(String("store.cnr"))!
     assert(reclaimed > 65536 and shrunk_size < peak_size / 4)
 
@@ -568,7 +568,81 @@ fn test_multi_region_pregen_1_fsync_flush_and_recovery() {
     println("wire_test: 16-region pregen 1-fsync flush + full idx crash rebuild + fast reopen OK")
 }
 
+/// A `store.cnr` that 0.2.3 wrote: one chunk's base and a chain of three deltas.
+const STORE_0_2_3: str = "434e52340300000001000000000000000000000000000000f1145573462cba5d435245430100000000000000000201000500000006000000010000000000000000000000000000000000000000000000eb040000b31888daf271642beb040000b31888daf271642b69ee11e41371403d0128b52ffd60f003052700f44c00010003009001000000030f223e608bbdf83983d42e8ef767e05fe7760eac5301b8753b08deba9f8b807b7f8a9eb8db053871b3fc4ea6076fe057d75eee8423c9782debb07e522f1300f3eff2fe102b4d78a9e3246ebe1777e04fc746ce5cf39138e59b581eeabf9b806b5f5a5e687b95b8e1134c8ed6277fe047b72eae34c359f89d4b00be824f2300e3cfc2bec0cbddf8194374aeee3787e03fa7168e0c9321b855fba85e1adfab805b3f2a1e181b253851739cce06478fe03797fe6ee463e9780dab50feb26f3300d3af927e706b6d7889a3c4ee1e5797e02f87e64ebc33b138c55bf89e4affbb804b1ffadec8bbb5b8c1d3ec0e36679fe02777ce2e940379f87d0ba03ee28f4300c38f623e200bfdf8f903142e4e77a7e01f67b60e6cd341b835bb48de7a1fcb803bffca9e785b453831333c4e6687afe017579eee44a30978ed6bf07e12af5300b36f32fed0ab8d786963646e7e97b7e00f4786ce1c73d138a51b981eaa3fdb802bdf9a5e28fbd5b8a1938c8e96a7bfe007376eaef44399f85dcb40be42cf6300a34f02be804b1df8d9c3b4aeaeb7c701090d192c476a95c701438dde37980171e969f18017b65d0bc17f4512e7c4a99589858994a7c2e50f417bbd0657b01179e961e168f78e2dd38137f5ba875c391d09fdf9fc071a355781b3ed2e77c82181e959d150d766fd9b41efa56227f4c9a5897569646772859fc1eb1d5697e03189e951c138b73ecd6301a7550ac78c592d09edd9ccc7cad5e701234d7eb7f84191e949b12097169d2bc15f05b26724e9b5896549342722252f415b7da6d7105199e941a10877ee6df38117b55a07bc793d09ddb99c877a75778193adcef72861a1e93991f057c63dbb41cf6502a75409c589552904e7d2c5bfc1cbddf6174071a9e93181d8379e0d83018715aa47ec994d09cd996c472a150701030d1e375881b1e92971c01776dd4bc13fc552e78429d5894509d4a782654f413b3d46577091b9e92161a8f74ead1381f775fa871cb95d09bd793c07dab59781736d6e7788a1c1e9195190d7267ddb41af25a227b449e58935e9a4673205dfc1ab9d9697a0b1c9e9114178b7fe4da30167d54ac74cd96d09ad590cc78a552701e3cdbeb7b8c1d1021317223651749ed10b4d96e841a20a7bf373fa8a21c06615cb894e1cf1ceb29f938f929eb1ccee194b85c61061ba1a83f36bea72019836dd8b41fec4916642271307020611243e618bbdf63881d22a8bf363da5ae17006a54bf9ae6c31fed2af937f726e717c8ea9cbf52660a1ea3a93f35bca42c148d66d0bb15e14d196623713f7e2d6d1d4def10b2d5688c1024a9bf353ba2aa120a635cb690ebc712ef2bf936f523e312c2e394b6586b0e11a5aa3f34baa1281f876fd8b21be6411c6824713e7c2a691847e818b9db6d801326aabf3439afa61d046c54bd96e0cb15e12cf935f320ef1dccec9cbd5e600214a7ab3f33b8ae241a8168d0b911eb451f6a25713d7a27651341e110b0d162841628abbf3337aca2180e655cb49ce5cf18e32df934f12deb18c6e594b454650617a9ac3f32b6ab20158b61d8b017e049126c26713c7824611e4bea18b7d76788192aacbf3235a9ae13086e54bb92eac31be52ef933ff2ae713c0ee9cbb5a6a0a1aabad3f31b4a82c10856ad0b71de54d156e27713b76216d1945e310bedd6c8c1c2cadb010000000600000053746174757302000000070705009190a7cacd952718180ccc001b435245430100000000000000000202000500000006000000020000000000000000000000000000007000000000000000eb040000b31888daf271642b300000005a002f818e9651de0598493b64fbfbc402010028b52ffd20472501002202060cc0a731ad2834547dab2d5ba6f3952242e3e09b873b7711041000490f3cf05004435245430100000000000000000202000500000006000000030000000000000000000000000000007000000000000000eb040000b31888daf271642b410000004147b87dff542d2965e049563aeba33502020028b52ffd208ead01007202070dc0a7315c2db7febfe1afbd650a552ba2af1c43cc38f8e8e1d25d040a00c003371dc80c1881bc956005901e180d8c360038435245430100000000000000000202000500000006000000040000000000000000000000000000007000000000000000eb040000b31888daf271642b58000000d0355a204c39c6126b180ede8714c2a202030028b52ffd20d465020022c30912d14b6bffcbf97f595630cc534615bfaaaa557777e24304666455a7720c31c381537da4952e040f004a90019e3464259218570806022fdc7420336004f2568215407a603430da00e043434d5401000000000000000400000000000000000000005324663b41182094"
+
+fn test_reads_and_extends_a_delta_chain_of_0_2_3() {
+    let dir = fresh_dir("chain")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+    var bytes = List<u8>()
+    for i in 0..STORE_0_2_3.len() / 2 {
+        let hi = STORE_0_2_3.byte_at(i * 2)
+        let lo = STORE_0_2_3.byte_at(i * 2 + 1)
+        bytes.push((if hi > 57 { hi - 87 } else { hi - 48 }) * 16 + (if lo > 57 { lo - 87 } else { lo - 48 }))
+    }
+    fs.replace(String("store.cnr"), bytes)!
+    assert(handle_wire_request(fs, enc_open(make_rev(3), String("minecraft:overworld"), CNR_FORMAT_VERSION, 1), true) == [0u8, 1, 0, 0, 0])
+
+    var expected = SectionState { revision: 4 }
+    var untouched = List<u8>()
+    for i in 0u32..400 { untouched.push(u8.wrap((i * i * 31 + 154) >> 3)) }
+    expected.sections.insert(0, [4u8; 20])
+    expected.sections.insert(1, [3u8; 20])
+    expected.sections.insert(2, untouched)
+    let old = handle_wire_request(fs, enc_read_sections(5, 6), true)
+    assert(old[0] == 0 and read_section_state(old[21..].copy())! == expected)
+
+    // The next delta goes on from it, and so does a compaction with the chain still in use.
+    assert(vfs_compact_store(fs)! > 0)
+    assert(handle_wire_request(fs, enc_read_sections(5, 6), true) == old)
+    let entry = SectionEntry { base: 4, revision: 5, snapshot: false, sections: [(1u32, none)], metadata: [(String("Status"), some([9u8]))] }
+    assert_accepted(handle_wire_request(fs, enc_save_sections(5, 6, 5, some(wire_section_revision(4)), wire_section_revision(5), false, entry.encode()!), true), wire_section_revision(5))
+    _ = expected.apply(entry)!
+    let new = handle_wire_request(fs, enc_read_sections(5, 6), true)
+    assert(new[0] == 0 and read_section_state(new[21..].copy())! == expected)
+
+    remove_dir_all(dir)!
+    println("wire_test: delta chains of 0.2.3 are read, compacted and extended OK")
+}
+
+/// One changed byte in a section may not cost the section, let alone the chunk.
+fn test_a_small_edit_appends_a_small_patch() {
+    let dir = fresh_dir("patch")
+    let fs = LocalFs { root: dir.copy(), sync_enabled: true }
+    var prng: u64 = 0x1234567890ABCDEFu64
+    var state = SectionState { revision: 1 }
+    for y in 0u32..8 {
+        var data = List<u8>()
+        for _ in 0..512usize {
+            prng ^= prng << 13
+            prng ^= prng >> 7
+            prng ^= prng << 17
+            put_u64_le(mut data, prng)
+        }
+        state.sections.insert(y, data)
+    }
+    assert_accepted(handle_wire_request(fs, enc_save_sections(0, 0, 1, none, wire_section_revision(1), true, state.encode_snapshot()!), true), wire_section_revision(1))
+    let start = fs.size(String("store.cnr"))!
+    assert(start > 32000)
+    for r in 2u64..42 {
+        var data = state.sections[u32.wrap(r % 8)].copy()
+        data[usize.wrap(r * 97)] = u8.wrap(r)
+        let entry = SectionEntry { base: r - 1, revision: r, snapshot: false, sections: [(u32.wrap(r % 8), some(data))], metadata: [] }
+        assert_accepted(handle_wire_request(fs, enc_save_sections(0, 0, r, some(wire_section_revision(r - 1)), wire_section_revision(r), false, entry.encode()!), true), wire_section_revision(r))
+        _ = state.apply(entry)!
+    }
+    let grown = fs.size(String("store.cnr"))! - start
+    let got = handle_wire_request(fs, enc_read_sections(0, 0), true)
+    assert(read_section_state(got[21..].copy())! == state)
+    assert(grown < start)
+    remove_dir_all(dir)!
+    println("wire_test: 40 one-byte edits of a {start} B chunk appended {grown} B OK")
+}
+
 fn main() {
+    test_reads_and_extends_a_delta_chain_of_0_2_3()
+    test_a_small_edit_appends_a_small_patch()
+
     test_open_whole_nbt_tombstones_scan_and_compaction()
     test_section_deltas_and_folding()
     test_crash_torn_tail_and_corrupt_extent()

@@ -7,13 +7,16 @@ import std.bytes.{i32_le, put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
 import src.cnr_vfs.{
     CNR_FORMAT_VERSION,
     CnrError,
+    Compaction,
     ReadOutcome,
     Rev16,
     StoreKind,
     verify_commit_file,
+    vfs_block_compaction,
     vfs_close,
     vfs_delete_record,
     vfs_flush,
+    vfs_maintain,
     vfs_presence,
     vfs_read_record,
     vfs_read_sections,
@@ -147,6 +150,31 @@ pub fn open_request_handle(input: List<u8>) -> u64? {
     let dim_len = usize(u32_le(input, 24))
     if input.len() != 28 + dim_len + 12 { return none }
     return some(u64_le(input, 28 + dim_len + 4))
+}
+
+/// Compaction work that is due before `input` is handled: only saves, deletes and Close carry any,
+/// and never a Flush. A failure stops compaction until the next Open and leaves the store as it
+/// was. Returns a line for the log, and whether it is a warning.
+pub fn maintain_before(fs: dyn StoreFs, input: List<u8>, tune: Compaction) -> (bool, String)? {
+    if input.len() < 8 or u32_le(input, 0) != WIRE_VERSION { return none }
+    let op = u32_le(input, 4)
+    if op != OP_SAVE and op != OP_SAVE_SECTIONS and op != OP_DELETE and op != OP_CLOSE { return none }
+    match vfs_maintain(fs, tune) {
+        ok(none) => return none,
+        ok(some(sizes)) => return some((false, "compacted store.cnr from {sizes.0 / 1000000} MB to {sizes.1 / 1000000} MB")),
+        err(e) => {
+            let why = match e {
+                CnrError.Corrupt(given) => given,
+                CnrError.Conflict => String("conflict"),
+                CnrError.Failed(_, given) => given,
+            }
+            match vfs_block_compaction(fs, why) {
+                ok => {},
+                err(_) => {},
+            }
+            return some((true, "compaction stopped until the next start: {why}"))
+        },
+    }
 }
 
 /// Dispatches one Calcite wire-v1 storage request against `fs`.

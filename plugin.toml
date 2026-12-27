@@ -1,6 +1,6 @@
 id = "section_store"
 name = "Section Store"
-version = "0.2.3"
+version = "0.2.4"
 api_version = "1.7"
 capabilities = ["providers", "dynamic_worlds"]
 
@@ -13,9 +13,10 @@ source = "https://github.com/jvz-devx/calcite-section-store"
 issues = "https://github.com/jvz-devx/calcite-section-store/issues"
 license = "MIT"
 notes = """
-v0.2.3 — Zero-copy snapshot fast-path and power-cut index-generation hardening:
-- Validates format-3 section snapshots structurally in-place without decoding/re-encoding SectionState maps on SaveSections(snapshot) or delta-free ReadSections.
-- Persists store.cnr's initial 32-byte header atomically on first write and advances a durable idx.gen counter on crash recovery so orphan uncommitted .idx files can never be misread after arbitrary POSIX write reordering (896/896 power-cut crash images verified).
+v0.2.4 — Smaller section saves, and compaction that runs by itself:
+- A changed chunk is stored as a patch against its base snapshot, so one changed block no longer rewrites its sections or the chunk.
+- store.cnr is compacted during play once a third of it is no longer used, in small steps before saves.
+- Reads stores of 0.2.3. 0.2.3 reports chunks that 0.2.4 patched as corrupt, so keep a backup to go back.
 """
 description_file = "assets/description.md"
 

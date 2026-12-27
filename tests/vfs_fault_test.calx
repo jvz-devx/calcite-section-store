@@ -11,7 +11,7 @@
 module tests.vfs_fault_test
 
 import std.bytes.{put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
-import src.cnr_vfs.{CNR_FORMAT_VERSION, Rev16}
+import src.cnr_vfs.{CNR_FORMAT_VERSION, Compaction, Rev16}
 import src.section_delta.{SectionEntry, SectionState, read_section_state, wire_section_revision}
 import src.vfs.{MAX_TRANSFER, StoreFs, VfsError}
 import src.wire.{
@@ -25,7 +25,8 @@ import src.wire.{
     OP_SAVE_SECTIONS,
     OP_SCAN,
     WIRE_VERSION,
-    handle_wire_request
+    handle_wire_request,
+    maintain_before
 }
 
 struct PendingWrite {
@@ -40,6 +41,8 @@ struct CrashState {
     record_points: bool
     write_count: u64
     sync_count: u64
+    /// How many more operations work before one fails, while a test counts them down.
+    until_fault: i64? = none
 }
 
 fn clone_files(src: Map<String, List<u8>>) -> Map<String, List<u8>> {
@@ -132,6 +135,18 @@ impl FaultFs {
         return rx.next()!
     }
 
+    /// Fails the operation the test chose, once.
+    fn tick(self) ! VfsError {
+        var s = self.take()
+        let left = s.until_fault else {
+            self.put(s)
+            return
+        }
+        s.until_fault = some(left - 1)
+        self.put(s)
+        if left == 0 { fail VfsError.Io("injected") }
+    }
+
     fn put(self, st: own CrashState) {
         var tx = self.cell.value.sender()
         tx.send(st)
@@ -140,6 +155,7 @@ impl FaultFs {
 
 impl StoreFs for FaultFs {
     fn read(self, name: String) -> List<u8> ! VfsError {
+        try self.tick()
         let s = self.take()
         let res = materialize_file(s.durable, s.pending, name)
         self.put(s)
@@ -149,6 +165,7 @@ impl StoreFs for FaultFs {
     }
 
     fn replace(self, name: String, data: List<u8>) ! VfsError {
+        try self.tick()
         if data.len() > MAX_TRANSFER { fail VfsError.Budget }
         var s = self.take()
         if s.record_points {
@@ -164,6 +181,7 @@ impl StoreFs for FaultFs {
     }
 
     fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! VfsError {
+        try self.tick()
         if len > MAX_TRANSFER { fail VfsError.Budget }
         let s = self.take()
         let res = materialize_file(s.durable, s.pending, name)
@@ -177,8 +195,18 @@ impl StoreFs for FaultFs {
     }
 
     fn write_at(self, name: String, offset: u64, data: List<u8>) ! VfsError {
+        try self.tick()
         if data.len() > MAX_TRANSFER { fail VfsError.Budget }
         var s = self.take()
+        if not s.record_points {
+            // No crash is taken of this store, so nothing asks what was synced.
+            var buf = s.durable.remove(name.copy()) ?? List<u8>()
+            apply_write(mut buf, offset, data)
+            s.durable.insert(name.copy(), buf)
+            s.write_count += 1
+            self.put(s)
+            return
+        }
         var ops = if let existing = s.pending.remove(name.copy()) { existing } else { List<PendingWrite>() }
         ops.push(PendingWrite { offset: offset, data: data.copy() })
         s.pending.insert(name.copy(), ops)
@@ -190,6 +218,7 @@ impl StoreFs for FaultFs {
     }
 
     fn size(self, name: String) -> u64 ! VfsError {
+        try self.tick()
         let s = self.take()
         let res = materialize_file(s.durable, s.pending, name)
         self.put(s)
@@ -198,6 +227,7 @@ impl StoreFs for FaultFs {
     }
 
     fn rename(self, from: String, to: String) ! VfsError {
+        try self.tick()
         var s = self.take()
         if s.record_points {
             s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
@@ -222,6 +252,7 @@ impl StoreFs for FaultFs {
     }
 
     fn remove(self, name: String) ! VfsError {
+        try self.tick()
         var s = self.take()
         let existed = s.durable.contains(name.copy()) or s.pending.contains(name.copy())
         if not existed {
@@ -235,6 +266,7 @@ impl StoreFs for FaultFs {
     }
 
     fn sync(self, name: String) ! VfsError {
+        try self.tick()
         var s = self.take()
         if s.record_points {
             s.crash_points.push((clone_files(s.durable), clone_pending(s.pending)))
@@ -429,7 +461,17 @@ fn make_entity_payload(seed: u64, size: usize) -> List<u8> {
     return out
 }
 
-fn run_power_cut_campaign() {
+/// Handles `input` as the plugin does: compaction work that is due first, then the request.
+fn send(fs: FaultFs, input: List<u8>, tune: Compaction, compactions: mut u64) -> List<u8> {
+    if let line = maintain_before(fs, input, tune) {
+        if line.0 { panic("{line.1}") }
+        compactions += 1
+    }
+    return handle_wire_request(fs, input, true)
+}
+
+fn run_power_cut_campaign(tune: Compaction, rounds: usize, want_compactions: u64) {
+    var compactions = 0u64
     let fs = FaultFs.new(true)
     assert(handle_wire_request(fs, enc_open(1), true) == [0u8, 1, 0, 0, 0])
 
@@ -450,7 +492,7 @@ fn run_power_cut_campaign() {
     var rng = 0x9E3779B97F4A7C15u64
     var total_crash_images = 0usize
 
-    for round in 0usize..12 {
+    for round in 0..rounds {
         var st0 = fs.take()
         st0.crash_points.clear()
         fs.put(st0)
@@ -471,10 +513,11 @@ fn run_power_cut_campaign() {
                         metadata: [(String("Round"), some([u8.wrap(round)]))],
                     }
                     let enc = entry.encode()!
-                    let reply = handle_wire_request(
+                    let reply = send(
                         fs,
                         enc_save_sections(cx, 0, seq, some(wire_section_revision(prev_r)), wire_section_revision(seq), false, enc),
-                        true
+                        tune,
+                        mut compactions
                     )
                     assert(reply.len() == 17 and reply[0] == 0)
                     _ = st.apply(entry)!
@@ -489,10 +532,11 @@ fn run_power_cut_campaign() {
                         st.sections.insert(y, make_entity_payload(seq * 31 + u64(y), 512))
                     }
                     let snap = st.encode_snapshot()!
-                    let reply = handle_wire_request(
+                    let reply = send(
                         fs,
                         enc_save_sections(cx, 0, seq, none, wire_section_revision(seq), true, snap),
-                        true
+                        tune,
+                        mut compactions
                     )
                     assert(reply.len() == 17 and reply[0] == 0)
                     cur_chunk_rev.insert(cx, seq)
@@ -506,10 +550,11 @@ fn run_power_cut_campaign() {
                 let do_del = prev_opt != none and ((next_rand(mut rng) % 3u64) == 0u64)
                 if do_del {
                     let prev_r = prev_opt!
-                    let reply = handle_wire_request(
+                    let reply = send(
                         fs,
                         enc_delete(1, cx, 0, seq, some(wire_section_revision(prev_r)), wire_section_revision(seq)),
-                        true
+                        tune,
+                        mut compactions
                     )
                     assert(reply.len() == 17 and reply[0] == 0)
                     cur_ent_rev.insert(cx, seq)
@@ -519,10 +564,11 @@ fn run_power_cut_campaign() {
                 } else {
                     let payload = make_entity_payload(seq * 53 + u64.wrap(cx), 256 + usize.wrap(next_rand(mut rng) % 1024u64))
                     let base_rev: Rev16? = if let pr = prev_opt { some(wire_section_revision(pr)) } else { none }
-                    let reply = handle_wire_request(
+                    let reply = send(
                         fs,
                         enc_save(1, cx, 0, seq, base_rev, wire_section_revision(seq), payload.copy()),
-                        true
+                        tune,
+                        mut compactions
                     )
                     assert(reply.len() == 17 and reply[0] == 0)
                     cur_ent_rev.insert(cx, seq)
@@ -626,10 +672,75 @@ fn run_power_cut_campaign() {
     let r_rd = handle_wire_request(rec_fs, enc_read(1, 0, 0), true)
     assert(r_rd[0] == 0 and r_rd[21..] == post_payload)
 
-    println("vfs_fault_test: {total_crash_images} power-cut/reorder/torn-write crash images verified (0 corrupt, 0 lost, 0 torn; {writes} writes, {syncs} syncs)")
+    println("vfs_fault_test: {total_crash_images} power-cut/reorder/torn-write crash images verified (0 corrupt, 0 lost, 0 torn; {writes} writes, {syncs} syncs, {compactions} compactions)")
+    assert(compactions >= want_compactions)
+}
+
+fn eager() -> Compaction {
+    return Compaction { min_dead: 2000, step_every: 1, step_bytes: 2500, last_bytes: 1200 }
+}
+
+/// Lets each file operation of compaction fail in turn, in a store that keeps running. Whatever
+/// fails, every record has to stay readable, before and after the next Open.
+fn run_fault_campaign() {
+    let quiet = Compaction { min_dead: u64.MAX }
+    var stopped = 0u64
+    var finished = 0u64
+    var nth = 0i64
+    loop {
+        let fs = FaultFs.new(false)
+        var none_yet = 0u64
+        assert(handle_wire_request(fs, enc_open(1), true) == [0u8, 1, 0, 0, 0])
+        var want = Map<i32, (u64, List<u8>)>()
+        var left = nth
+        var hit = false
+        for seq in 1u64..45 {
+            let cx = i32.wrap(seq * 7 % 5) * 20
+            let payload = make_entity_payload(seq * 91 + 5, 700)
+            let base: Rev16? = if let old = want.find(cx) { some(wire_section_revision(old.0)) } else { none }
+            let request = enc_save(1, cx, 0, seq, base, wire_section_revision(seq), payload.copy())
+
+            var armed = fs.take()
+            armed.until_fault = if hit { none } else { some(left) }
+            fs.put(armed)
+            let line = maintain_before(fs, request, eager())
+            var after = fs.take()
+            if let now = after.until_fault {
+                left = now
+                if now < 0 { hit = true }
+            }
+            after.until_fault = none
+            fs.put(after)
+            if let told = line {
+                if told.0 { stopped += 1 } else { finished += 1 }
+            }
+
+            assert(send(fs, request, quiet, mut none_yet)[0] == 0)
+            want.insert(cx, (seq, payload))
+            if seq % 4 == 0 { assert(handle_wire_request(fs, enc_flush(seq), true)[0] == 0) }
+            // Reading all of them after each save is slow, and only the failure can lose any.
+            if line == none and seq % 11 != 0 { continue }
+            for (at, kept) in want {
+                let got = handle_wire_request(fs, enc_read(1, at, 0), true)
+                assert(got[0] == 0 and u64_le(got, 1) == kept.0 and got[21..] == kept.1)
+            }
+        }
+        assert(handle_wire_request(fs, enc_flush(60), true)[0] == 0)
+        assert(handle_wire_request(fs, enc_open(2), true) == [0u8, 1, 0, 0, 0])
+        for (at, kept) in want {
+            let got = handle_wire_request(fs, enc_read(1, at, 0), true)
+            assert(got[0] == 0 and u64_le(got, 1) == kept.0 and got[21..] == kept.1)
+        }
+        if not hit { break }
+        nth += 1
+    }
+    println("vfs_fault_test: {nth} file operations of compaction failed in turn, {stopped} stopped it, {finished} compactions finished (0 lost)")
+    assert(stopped > 100 and finished > 100)
 }
 
 fn main() {
-    run_power_cut_campaign()
+    run_power_cut_campaign(Compaction {}, 12, 0)
+    run_power_cut_campaign(eager(), 24, 3)
+    run_fault_campaign()
     println("ALL vfs_fault_test checks PASSED")
 }

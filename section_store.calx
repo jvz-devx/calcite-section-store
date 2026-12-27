@@ -18,12 +18,13 @@ import calcite.{
 import calcite.abi
 import std.bytes.{u32_le}
 import std.registration
-import src.cnr_vfs.{CNR_FORMAT_VERSION}
+import src.cnr_vfs.{CNR_FORMAT_VERSION, Compaction}
 import src.host_vfs.{HostFs}
 import src.wire.{
     OP_OPEN,
     WIRE_VERSION,
     handle_wire_request,
+    maintain_before,
     open_request_handle,
     reply_failed
 }
@@ -45,7 +46,7 @@ fn on_load(ctx: u64) -> i32 {
         return status
     }
     _ = registration.set(0u32, i64.wrap(handle))
-    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.2.3 loaded (wire-v1, format={CNR_FORMAT_VERSION}, log-store=true, section-deltas=true)")
+    _ = abi.log(ctx, LOG_LEVEL_INFO, "section_store v0.2.4 loaded (wire-v1, format={CNR_FORMAT_VERSION}, log-store=true, section-deltas=true)")
     return STATUS_OK
 }
 
@@ -93,6 +94,9 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         return write_reply(ctx, reply_failed(false, "storage_current_handle failed with status {status}"))
     }
     let fs = HostFs { ctx: ctx, handle: handle }
+    if let line = maintain_before(fs, input, Compaction {}) {
+        _ = abi.log(ctx, if line.0 { LOG_LEVEL_WARN } else { LOG_LEVEL_INFO }, "section_store: {line.1}")
+    }
     let reply = handle_wire_request(fs, input, true)
     return write_reply(ctx, reply)
 }
