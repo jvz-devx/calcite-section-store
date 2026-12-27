@@ -1,31 +1,29 @@
-**Section Store** is a drop-in chunk storage backend for Calcite that replaces vanilla Anvil region files (`.mca`) with a faster, smaller, crash-safe format (`.cnr`).
+**Section Store** is a drop-in chunk storage backend for Calcite that replaces vanilla Anvil region files (`.mca`) with a smaller, crash-safe format (`.cnr`).
 
 ### At a glance
 
-- **Up to 6-7x faster saves** than Anvil Deflate (**~5x faster** than Anvil LZ4) when saving modified chunks
-- **Up to 2x faster chunk reads** on dense survival worlds
-- **Up to 2x smaller on disk** than Anvil Deflate (**up to 3.5x smaller** than Anvil LZ4) on Calcite server worlds
+- **About 20% smaller on disk** than Anvil in our test on a Calcite server
+- **Slower saves:** the same test took about 2.5x as long as Anvil to save edited chunks
 - **Crash & power-cut safe** — atomic region commits with checksums keep your world intact if the server crashes or loses power mid-save
 - **100% lossless** — preserves all vanilla and custom NBT data, entities, POIs, and unknown tags untouched
 - **Safe native plugin** — compiled in safe Calx (`--safe-only`, fuel-metered) with all file I/O isolated to Calcite's managed storage handle
 
 ### How it works
 
-Instead of recompressing and rewriting an entire chunk every time a few blocks change, Section Store stores a Zstd-compressed base plus lightweight section-level deltas. Unchanged sections are skipped during saves, and dead space is reclaimed automatically.
+Section Store keeps a Zstd-compressed base of each chunk. When the chunk changes, it stores a small patch against that base instead of the whole chunk. Space that is no longer used is reclaimed during play.
 
 ### Benchmarks
 
-Measured on Linux x86-64 with `fsync` enabled (4 workers, 6 rotating rounds):
+Version 0.2.4 on a Calcite server on Linux x86-64, in a world of 9,216 generated chunks. Each round of edits changed one block in each of 1,024 chunks.
 
-| Workload | Metric | Anvil (Deflate) | Anvil (LZ4) | **Section Store** | Speedup / Savings |
-| --- | --- | ---: | ---: | ---: | --- |
-| Fresh Overworld (1,024 chunks) | Repeated save | 327 ms | 270 ms | **53 ms** | **6.2x faster** than Deflate |
-| Hermitcraft S10 (1,024 chunks) | Repeated save | 491 ms | 337 ms | **67 ms** | **7.3x faster** than Deflate |
-| Hermitcraft S10 (1,024 chunks) | Warm read | 50 ms | 28 ms | **23 ms** | **2.1x faster** than Deflate |
-| Hermitcraft S10 (1,024 chunks) | Disk size | 13.8 MB | 20.8 MB | **13.6 MB** | **35% smaller** than LZ4 |
-| Calcite Worker Rig (256 chunks) | Disk size | 3.68 MB | 6.08 MB | **1.75 MB** | **2.1x smaller** than Deflate |
+| | Anvil | Section Store |
+| --- | ---: | ---: |
+| World size, freshly generated | 135 MB | **110 MB** |
+| World size, after three rounds of edits | 149 MB | **120 MB** |
+| Saving 1,024 edited chunks, world in memory | **0.2–0.3 s** | 0.5–0.7 s |
+| Saving 1,024 edited chunks, world on disk | **0.7–0.8 s** | 1.7–1.9 s |
 
-*(Batched flush numbers shown for Overworld/Hermitcraft; see the [GitHub repository](https://github.com/jvz-devx/calcite-section-store) for full methodology and unbatched numbers.)*
+Pick it for the smaller world. If save speed matters more to you, stay with Anvil.
 
 ### Setup
 

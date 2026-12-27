@@ -21,9 +21,26 @@ The plugin keeps one append-only log per dimension, `store.cnr`, with an index f
 
 ## Benchmarks
 
+### On a Calcite server
+
+Version 0.2.4 in a world of 9,216 generated chunks. Each round of edits changed one block in each of 1,024 chunks, followed by `save-all flush`.
+
+| | Anvil | Section Store |
+| --- | ---: | ---: |
+| World size, freshly generated | 135 MB | **110 MB** |
+| World size, after three rounds of edits | 149 MB | **120 MB** |
+| Saving 1,024 edited chunks, world in memory | **0.2–0.3 s** | 0.5–0.7 s |
+| Saving 1,024 edited chunks, world on disk | **0.7–0.8 s** | 1.7–1.9 s |
+
+Saves are about 2.5x slower than Anvil's here, unlike in the library benchmarks below.
+
+### The library on its own
+
+These ran an earlier version outside a server, on `.cnr` regions rather than the plugin's `store.cnr`. They don't predict how fast a server saves.
+
 6 rotating rounds (+ discarded warmup), 1,024 chunks, 4 workers, 5 edit cycles, `fsync` enabled on disk-backed ext4 (Linux x86_64, Calx `0.1.0-nightly.202612121502`). Median `[min, max]`:
 
-### Fresh Overworld (`r.0.0.mca`, 1,024 chunks)
+#### Fresh Overworld (`r.0.0.mca`, 1,024 chunks)
 
 | Writer | Initial save (ms) | Repeated save (ms) | Warm read (ms) | Final size |
 | --- | ---: | ---: | ---: | ---: |
@@ -33,7 +50,7 @@ The plugin keeps one append-only log per dimension, `store.cnr`, with an index f
 | Plugin batched `save`+`flush` (`nbt`, 1×1024) | 85.9 `[69.1, 88.6]` | 52.5 `[48.1, 57.1]` | 18.3 `[16.8, 36.0]` | 8.42 MB |
 | Plugin batched `save`+`flush` (`binary`, 1×1024) | 80.9 `[74.1, 87.1]` | 53.2 `[50.4, 56.7]` | 17.6 `[16.0, 36.9]` | 8.21 MB |
 
-### Hermitcraft Season 10 Overworld (`r.0.0.mca`, 1,024 chunks)
+#### Hermitcraft Season 10 Overworld (`r.0.0.mca`, 1,024 chunks)
 
 | Writer | Initial save (ms) | Repeated save (ms) | Warm read (ms) | Final size |
 | --- | ---: | ---: | ---: | ---: |
@@ -45,7 +62,7 @@ The plugin keeps one append-only log per dimension, `store.cnr`, with an index f
 
 *Note on batched size:* flushing all 1,024 chunks in one root flip keeps all 1,024 previous patches reserved until the flip completes, adding ~0.8–1.5 MB steady-state space compared to 128-chunk batches while cutting repeated save latency to 52–67 ms.
 
-### Calcite Server Worker Rig (256 synthetic chunks, 4 workers, 6 rounds)
+#### Calcite Server Worker Rig (256 synthetic chunks, 4 workers, 6 rounds)
 
 | Writer | Repeated save (ms) | Final size |
 | --- | ---: | ---: |

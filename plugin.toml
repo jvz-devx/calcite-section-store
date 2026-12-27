@@ -5,9 +5,9 @@ api_version = "1.7"
 capabilities = ["providers", "dynamic_worlds"]
 
 [directory]
-summary = "Crash-safe chunk storage for Calcite with Zstd section deltas: up to 6-7x faster saves and up to 2x smaller worlds."
+summary = "Crash-safe chunk storage for Calcite with Zstd patches: worlds about 20% smaller than Anvil, with slower saves."
 category = "world"
-tags = ["storage", "chunks", "world", "performance", "zstd"]
+tags = ["storage", "chunks", "world", "zstd"]
 homepage = "https://github.com/jvz-devx/calcite-section-store"
 source = "https://github.com/jvz-devx/calcite-section-store"
 issues = "https://github.com/jvz-devx/calcite-section-store/issues"
