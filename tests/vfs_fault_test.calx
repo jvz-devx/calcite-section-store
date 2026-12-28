@@ -749,6 +749,7 @@ fn test_batch_commit_power_cuts() {
 
     var images = 0usize
     var seed = 0xA751u64
+    var point_index = 0usize
     for point in points {
         for mode in 0u64..4 {
             seed = next_rand(mut seed)
@@ -764,8 +765,10 @@ fn test_batch_commit_power_cuts() {
                 present += 1
             }
             assert(present == 0 or present == 4)
+            if point_index >= points.len() - 2 { assert(present == 4) }
             images += 1
         }
+        point_index += 1
     }
 
     let durable = FaultFs.from_durable(final_disk)
