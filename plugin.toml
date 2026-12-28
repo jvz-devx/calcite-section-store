@@ -13,11 +13,14 @@ source = "https://github.com/jvz-devx/calcite-section-store"
 issues = "https://github.com/jvz-devx/calcite-section-store/issues"
 license = "MIT"
 notes = """
-v0.2.5 — Saves that a power cut or a disk error could lose:
-- After a power cut or a failed write, as on a full disk, 0.2.4 could go back to an older version of a chunk or lose it, even after a finished save. Those cases are fixed.
-- The first start after 0.2.4 reads the whole store once to check it.
-- Takes saves in batches from servers that offer them, with fewer file operations. Saves take about as long as before.
-- The format is the same, so you can go back to 0.2.4.
+v0.2.5 — Saves that a power cut or a disk error could lose, and smaller worlds:
+- After a power cut or a failed write, as on a full disk, earlier versions could go back to an older version of a chunk or lose it, even after a finished save. The cases we found are fixed.
+- A changed chunk is stored as a patch against its base snapshot, so one changed block no longer rewrites its sections or the chunk.
+- store.cnr is compacted during play once a third of it is no longer used, in small steps before saves.
+- Takes saves in batches from servers that offer them, with fewer file operations.
+- The first start after an update reads the whole store once to check it, so it takes a little longer.
+- Reads stores of 0.2.3. 0.2.3 reports chunks that this version patched as corrupt, so keep a backup to go back.
+- Saves are slower than with Anvil. Earlier descriptions said they were faster, which isn't so on a real server.
 """
 description_file = "assets/description.md"
 
