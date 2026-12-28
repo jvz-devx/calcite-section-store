@@ -367,8 +367,8 @@ fn test_section_deltas_and_folding() {
 
     assert_accepted(handle_wire_request(fs, enc_save_sections(7, -3, 1, none, rev1, true, snap1.copy()), true), rev1)
 
-    // Apply 10 incremental single-section deltas (rev 2..11), exercising bounded
-    // raw-change chains and automatic base folds after four changes.
+    // Apply 10 incremental single-section deltas (rev 2..11), exercising
+    // patches against the base and automatic base folds.
     var expected = s1.copy()
     for step in 2u64..12 {
         let prev = step - 1

@@ -1,6 +1,6 @@
 id = "section_store"
 name = "Section Store"
-version = "0.2.4"
+version = "0.2.5"
 api_version = "1.7"
 capabilities = ["providers", "dynamic_worlds"]
 
@@ -13,10 +13,11 @@ source = "https://github.com/jvz-devx/calcite-section-store"
 issues = "https://github.com/jvz-devx/calcite-section-store/issues"
 license = "MIT"
 notes = """
-v0.2.4 — Smaller section saves, and compaction that runs by itself:
-- A changed chunk is stored as a patch against its base snapshot, so one changed block no longer rewrites its sections or the chunk.
-- store.cnr is compacted during play once a third of it is no longer used, in small steps before saves.
-- Reads stores of 0.2.3. 0.2.3 reports chunks that 0.2.4 patched as corrupt, so keep a backup to go back.
+v0.2.5 — Saves that a power cut or a disk error could lose:
+- After a power cut or a failed write, as on a full disk, 0.2.4 could go back to an older version of a chunk or lose it, even after a finished save. Those cases are fixed.
+- The first start after 0.2.4 reads the whole store once to check it.
+- Takes saves in batches from servers that offer them, with fewer file operations. Saves take about as long as before.
+- The format is the same, so you can go back to 0.2.4.
 """
 description_file = "assets/description.md"
 

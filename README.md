@@ -17,7 +17,8 @@ The plugin keeps one append-only log per dimension, `store.cnr`, with an index f
 
 - **Patches:** a changed chunk is appended as its newest snapshot, compressed with its base snapshot as the dictionary. Past half the base's size, the chunk gets a new base.
 - **Compaction:** once at least 16 MB and a third of the log is no longer used, what still is gets copied to a new log. Every 128 KB of saves copy about 4 MB, before a save and never inside a flush, and a rename puts the new log in place. While it runs, the disk holds both. An unfinished compaction starts over at the next start. If one fails, the store goes on without it until the next start, and `compact.failed` in the store's folder says why.
-- **Versions:** 0.2.4 reads what 0.2.3 wrote. 0.2.3 reports chunks that 0.2.4 patched as corrupt, so keep a backup to go back.
+- **After a crash:** a start that doesn't follow a clean stop makes the index anew from the log, up to the last finished flush, and clears what is behind it.
+- **Versions:** 0.2.5 and 0.2.4 read each other's stores. The first start of 0.2.5 after 0.2.4 reads the whole log once, as 0.2.4 could leave its index behind the log. 0.2.4 reads what 0.2.3 wrote. 0.2.3 reports chunks that 0.2.4 patched as corrupt, so keep a backup to go back.
 
 ## Benchmarks
 
@@ -86,6 +87,10 @@ parent/
 ```bash
 # 1. Run unit, sector-reuse, single-slot fallback, dual-slot corruption, and staged-flush tests
 CALX_LEAKS=1 calx tests/store_test.calx
+
+# Failing files and power cuts, also in turns with 0.2.4 (its sources are in tests/v024), then about a minute of random ones
+CALX_LEAKS=1 calx tests/recovery_test.calx
+calx --release tests/recovery_soak.calx
 
 # 2. Build the --safe-only native plugin and package dist/section_store.calcite
 ./tools/package.sh

@@ -80,6 +80,8 @@ const STATE_SIZE: usize = 64
 const STATE_COMPACTING: u32 = 4
 const STATE_SWAPPING: u32 = 8
 const STATE_BLOCKED: u32 = 16
+// Not set by 0.2.4 and before, which leave it out when they write the state.
+const STATE_SYNCED: u32 = 128
 const IDX_GEN_MAGIC: u32 = 0x31475849
 const IDX_GEN_SIZE: usize = 16
 const COMMIT_MAGIC: u32 = 0x334D4343
@@ -196,6 +198,9 @@ struct StoreState {
     swapping: bool = false
     /// A compaction failed. The next one waits for the next Open.
     blocked: bool = false
+    /// The index is one this version made or went on with, so a clean stop synced it and every region is
+    /// on the list. 0.2.4 and before did neither for sure.
+    synced: bool = false
 }
 
 fn encode_state(s: StoreState) -> List<u8> {
@@ -206,6 +211,7 @@ fn encode_state(s: StoreState) -> List<u8> {
     if s.compacting { flags |= STATE_COMPACTING }
     if s.swapping { flags |= STATE_SWAPPING }
     if s.blocked { flags |= STATE_BLOCKED }
+    if s.synced { flags |= STATE_SYNCED }
     put_u32_le(mut out, flags)
     put_u64_le(mut out, s.log_gen)
     put_u64_le(mut out, s.write_pos)
@@ -240,6 +246,7 @@ fn decode_state(bytes: List<u8>) -> StoreState? {
         compacting: (flags & STATE_COMPACTING) != 0,
         swapping: (flags & STATE_SWAPPING) != 0,
         blocked: (flags & STATE_BLOCKED) != 0,
+        synced: (flags & STATE_SYNCED) != 0,
     })
 }
 
@@ -276,6 +283,24 @@ fn write_state(fs: dyn StoreFs, s: StoreState) ! CnrError {
         ok => {},
         err(e) => fail map_vfs("store.state write", e),
     }
+}
+
+/// The state as a change starts from it. The first since a clean close takes that back, on the disk too:
+/// with the log's size unchanged by a power cut, the next Open would trust an index that saves have been
+/// writing to. Open leaves this to the first change, so that nobody waits for the disk to read a world.
+fn changing(fs: dyn StoreFs, s: StoreState) -> StoreState ! CnrError {
+    if s.clean_closed == 0 { return s }
+    var st = s
+    st.clean_closed = 0
+    try write_state(fs, st)
+    match fs.sync(String("store.state")) {
+        ok => {},
+        err(e) => {
+            if let err(_) = write_state(fs, s) {}
+            fail map_vfs("store.state sync", e)
+        },
+    }
+    return st
 }
 
 fn read_state(fs: dyn StoreFs) -> StoreState? ! CnrError {
@@ -325,8 +350,13 @@ pub fn vfs_prepare(fs: dyn StoreFs) ! CnrError {
 }
 
 fn ensure_state(fs: dyn StoreFs) -> StoreState ! CnrError {
-    if let s = try read_state(fs) {
-        return s
+    if let s = try read_state(fs) { return try changing(fs, s) }
+    match fs.size(String("store.cnr")) {
+        // One without a record yet may have lost its first state to a failed write.
+        ok(n) if n <= u64(LOG_HDR_SIZE) => {},
+        ok(_) => fail CnrError.Failed(false, String("store.state is missing or damaged; the next start makes it anew")),
+        err(VfsError.NotFound) => {},
+        err(e) => fail map_vfs("store.cnr size", e),
     }
     let gen = 1u64
     let ig = try read_idx_gen(fs)
@@ -346,6 +376,7 @@ fn ensure_state(fs: dyn StoreFs) -> StoreState ! CnrError {
         dirty: 0u32,
         clean_closed: 0u32,
         idx_gen: ig,
+        synced: true,
     }
     try write_state(fs, s)
     return s
@@ -490,6 +521,20 @@ fn read_slot(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32, slot: usize, id
     }
 }
 
+/// The slot a save is about to replace, and whether its index file belongs to this index. One that an
+/// earlier index left behind, as after a power cut that took the records of a new region but not the
+/// file, says no: its region still has to go on the list, or compaction would leave it out.
+fn read_slot_to_save(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32, slot: usize, idx_gen: u32) -> (SlotEntry, bool) ! CnrError {
+    let (entry, there) = try read_slot(fs, kind, rx, rz, slot, idx_gen)
+    if not there or not is_zero_rev(entry.rev) { return (entry, there) }
+    // Up to 0.2.4 the field was 0, which puts a region on the list once more. The list allows for that.
+    let ours = match fs.read_at(region_rel_path(kind, rx, rz), 24, 8) {
+        ok(b) => b.len() == 8 and u64_le(b, 0) == u64(idx_gen),
+        err(e) => fail map_vfs("idx header read", e),
+    }
+    return (entry, ours)
+}
+
 fn append_region_list(fs: dyn StoreFs, log_gen: u64, kind: StoreKind, rx: i32, rz: i32) ! CnrError {
     var count = 0u32
     var valid = false
@@ -598,12 +643,13 @@ fn write_slot(fs: dyn StoreFs, kind: StoreKind, rx: i32, rz: i32, slot: usize, e
         put_u32_le(mut hdr, u32(kind.byte()))
         put_u64_le(mut hdr, u64.wrap(pack_pos(rx, rz)))
         put_u64_le(mut hdr, log_gen)
-        put_u64_le(mut hdr, 0u64)
+        put_u64_le(mut hdr, u64(entry.gen_lo))
+        // First on the list, as a save tried again after a failure finds the file there.
+        try append_region_list(fs, log_gen, kind, rx, rz)
         match fs.write_at(path.copy(), 0, hdr) {
             ok => {},
             err(e) => fail map_vfs("idx header init", e),
         }
-        try append_region_list(fs, log_gen, kind, rx, rz)
     }
     let off = u64(IDX_HDR_SIZE + slot * IDX_SLOT_SIZE)
     match fs.write_at(path, off, encode_slot(entry)) {
@@ -851,7 +897,7 @@ fn rebuild_indexes_from_log(fs: dyn StoreFs, log_gen: u64, idx_gen: u32, file_si
                 } else {
                     match read_range(fs, String("store.cnr"), p_off, usize(payload_len)) {
                         ok(pb) => pb.len() == usize(payload_len) and xxh64(pb) == payload_hash,
-                        err(_) => false,
+                        err(e) => fail map_vfs("log scan payload read", e),
                     }
                 }
                 if not p_ok { break }
@@ -920,6 +966,7 @@ fn rebuild_indexes_from_log(fs: dyn StoreFs, log_gen: u64, idx_gen: u32, file_si
             set_u32_le(mut tbl, 4, u32(r.kind.byte()))
             set_u64_le(mut tbl, 8, u64.wrap(pack_pos(r.rx, r.rz)))
             set_u64_le(mut tbl, 16, log_gen)
+            set_u64_le(mut tbl, 24, u64(idx_gen))
             let encoded = encode_slot(r.entry)
             let dst = IDX_HDR_SIZE + r.slot * IDX_SLOT_SIZE
             for i in 0usize..IDX_SLOT_SIZE {
@@ -951,7 +998,8 @@ fn rebuild_indexes_from_log(fs: dyn StoreFs, log_gen: u64, idx_gen: u32, file_si
 
 /// Validates optional `commit.sec` (returns Corrupt if corrupted), checks `store.cnr`,
 /// and rebuilds `.idx` files from `store.cnr` if the prior session did not close cleanly.
-/// Executes **0 fsyncs** so `Open` always completes in milliseconds.
+/// After a clean close that takes milliseconds. Otherwise, and once after 0.2.4 or before, it reads the
+/// whole log, clears what was never committed behind it and syncs both.
 pub fn verify_commit_file(fs: dyn StoreFs) -> u64 ! CnrError {
     let commit_seq = match fs.read(String("commit.sec")) {
         ok(bytes) => {
@@ -993,29 +1041,25 @@ pub fn verify_commit_file(fs: dyn StoreFs) -> u64 ! CnrError {
     // and `file_size`, and the trailing commit frame verifies, skip scanning the log (< 1 ms).
     let cur_idx_gen = try read_idx_gen(fs)
     if let st = try read_stored_state(fs) {
-        if st.clean_closed == 1 and st.dirty == 0 and st.log_gen == log_gen and st.idx_gen == cur_idx_gen and st.write_pos == st.committed_pos and st.committed_pos == file_size {
-            if file_size == u64(LOG_HDR_SIZE) {
-                var reopened = st
-                reopened.clean_closed = 0
-                reopened.compacting = false
-                reopened.blocked = false
-                try write_state(fs, reopened)
-                return if st.last_seq > commit_seq { st.last_seq } else { commit_seq }
-            }
-            if file_size >= u64(LOG_HDR_SIZE + CMT_SIZE) {
+        if st.clean_closed == 1 and st.synced and st.dirty == 0 and st.log_gen == log_gen and st.idx_gen == cur_idx_gen and st.write_pos == st.committed_pos and st.committed_pos == file_size {
+            var seq: u64? = none
+            if file_size == u64(LOG_HDR_SIZE) { seq = some(st.last_seq) }
+            else if file_size >= u64(LOG_HDR_SIZE + CMT_SIZE) {
                 let tail = match fs.read_at(String("store.cnr"), file_size - u64(CMT_SIZE), CMT_SIZE) {
                     ok(b) => b,
-                    err(_) => List<u8>(),
+                    err(e) => fail map_vfs("store.cnr tail read", e),
                 }
-                if let seq = parse_commit_frame(tail, 0, log_gen) {
-                    var reopened = st
-                    reopened.clean_closed = 0
+                seq = parse_commit_frame(tail, 0, log_gen)
+            }
+            if let last = seq {
+                if st.compacting or st.blocked or st.last_seq != last {
+                    var reopened = try changing(fs, st)
                     reopened.compacting = false
                     reopened.blocked = false
-                    reopened.last_seq = seq
+                    reopened.last_seq = last
                     try write_state(fs, reopened)
-                    return if seq > commit_seq { seq } else { commit_seq }
                 }
+                return if last > commit_seq { last } else { commit_seq }
             }
         }
     }
@@ -1024,8 +1068,37 @@ pub fn verify_commit_file(fs: dyn StoreFs) -> u64 ! CnrError {
     // orphan uncommitted `.idx` file whose `regions.list` entry never landed is
     // automatically ignored, rebuild all committed `.idx` files from `store.cnr`,
     // and durably persist `idx.gen`.
+    // The tables are written over in place, so nothing on the disk may call them clean meanwhile.
+    // 0.2.4 doesn't sync the state when it takes a clean stop back, so that is done here whatever it says.
+    if let was = try read_stored_state(fs) {
+        var open = was
+        open.clean_closed = 0
+        try write_state(fs, open)
+        match fs.sync(String("store.state")) {
+            ok => {},
+            err(e) => {
+                if let err(_) = write_state(fs, was) {}
+                fail map_vfs("recovery sync store.state", e)
+            },
+        }
+    }
     let new_idx_gen = if cur_idx_gen == 0xFFFFFFFFu32 { 2u32 } else { cur_idx_gen + 1u32 }
     let (committed_pos, last_seq, live_bytes) = try rebuild_indexes_from_log(fs, log_gen, new_idx_gen, file_size)
+    // What a torn flush left behind the last commit could follow on a later one just as well.
+    var rest = file_size - committed_pos
+    while rest > 0 {
+        let n = if rest < u64(SCAN_BUF_SIZE) { usize.wrap(rest) } else { SCAN_BUF_SIZE }
+        let zeros: List<u8> = [0u8; n]
+        match fs.write_at(String("store.cnr"), file_size - rest, zeros) {
+            ok => {},
+            err(e) => fail map_vfs("clearing what was never committed", e),
+        }
+        rest -= u64(n)
+    }
+    match fs.sync(String("store.cnr")) {
+        ok => {},
+        err(e) => fail map_vfs("recovery sync store.cnr", e),
+    }
     try write_idx_gen(fs, new_idx_gen)
 
     let s = StoreState {
@@ -1037,6 +1110,7 @@ pub fn verify_commit_file(fs: dyn StoreFs) -> u64 ! CnrError {
         dirty: 0u32,
         clean_closed: 0u32,
         idx_gen: new_idx_gen,
+        synced: true,
     }
     try write_state(fs, s)
     return if last_seq > commit_seq { last_seq } else { commit_seq }
@@ -1118,7 +1192,7 @@ pub fn vfs_save_record(fs: dyn StoreFs, kind: StoreKind, cx: i32, cz: i32, base_
     var st = try ensure_state(fs)
     let (rx, rz) = region_coords(cx, cz)
     let slot = chunk_slot(cx, cz)
-    let (cur, idx_existed) = try read_slot(fs, kind, rx, rz, slot, st.idx_gen)
+    let (cur, idx_existed) = try read_slot_to_save(fs, kind, rx, rz, slot, st.idx_gen)
     let cur_absent = is_zero_rev(cur.rev)
     let cur_tomb = (cur.flags & SLOT_TOMBSTONE) != 0
 
@@ -1246,8 +1320,8 @@ pub fn vfs_save_record(fs: dyn StoreFs, kind: StoreKind, cx: i32, cz: i32, base_
     st.dirty = 1u32
     st.clean_closed = 0u32
 
-    try write_slot(fs, kind, rx, rz, slot, next_entry, idx_existed, st.log_gen)
     try write_state(fs, st)
+    try write_slot(fs, kind, rx, rz, slot, next_entry, idx_existed, st.log_gen)
     return next_rev
 }
 
@@ -1279,7 +1353,7 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
         var st = try ensure_state(fs)
         let (rx, rz) = region_coords(cx, cz)
         let slot = chunk_slot(cx, cz)
-        let (cur, idx_existed) = try read_slot(fs, StoreKind.Chunk, rx, rz, slot, st.idx_gen)
+        let (cur, idx_existed) = try read_slot_to_save(fs, StoreKind.Chunk, rx, rz, slot, st.idx_gen)
         let cur_absent = is_zero_rev(cur.rev)
 
         if not cur_absent and (cur.flags & SLOT_SECTIONS) == 0 {
@@ -1347,8 +1421,8 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
         st.dirty = 1u32
         st.clean_closed = 0u32
 
-        try write_slot(fs, StoreKind.Chunk, rx, rz, slot, next_entry, idx_existed, st.log_gen)
         try write_state(fs, st)
+        try write_slot(fs, StoreKind.Chunk, rx, rz, slot, next_entry, idx_existed, st.log_gen)
         return next_rev
     }
 
@@ -1372,7 +1446,7 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
     var st = try ensure_state(fs)
     let (rx, rz) = region_coords(cx, cz)
     let slot = chunk_slot(cx, cz)
-    let (cur, idx_existed) = try read_slot(fs, StoreKind.Chunk, rx, rz, slot, st.idx_gen)
+    let (cur, idx_existed) = try read_slot_to_save(fs, StoreKind.Chunk, rx, rz, slot, st.idx_gen)
     let cur_absent = is_zero_rev(cur.rev)
 
     if not cur_absent and (cur.flags & SLOT_SECTIONS) == 0 {
@@ -1466,8 +1540,8 @@ pub fn vfs_save_sections(fs: dyn StoreFs, cx: i32, cz: i32, base_rev: Rev16?, ne
     st.dirty = 1u32
     st.clean_closed = 0u32
 
-    try write_slot(fs, StoreKind.Chunk, rx, rz, slot, next_entry, idx_existed, st.log_gen)
     try write_state(fs, st)
+    try write_slot(fs, StoreKind.Chunk, rx, rz, slot, next_entry, idx_existed, st.log_gen)
     return next_rev
 }
 
@@ -1486,7 +1560,7 @@ pub fn vfs_delete_record(fs: dyn StoreFs, kind: StoreKind, cx: i32, cz: i32, bas
     var st = try ensure_state(fs)
     let (rx, rz) = region_coords(cx, cz)
     let slot = chunk_slot(cx, cz)
-    let (cur, idx_existed) = try read_slot(fs, kind, rx, rz, slot, st.idx_gen)
+    let (cur, idx_existed) = try read_slot_to_save(fs, kind, rx, rz, slot, st.idx_gen)
     let cur_absent = is_zero_rev(cur.rev)
     let cur_tomb = (cur.flags & SLOT_TOMBSTONE) != 0
 
@@ -1528,8 +1602,8 @@ pub fn vfs_delete_record(fs: dyn StoreFs, kind: StoreKind, cx: i32, cz: i32, bas
     st.dirty = 1u32
     st.clean_closed = 0u32
 
-    try write_slot(fs, kind, rx, rz, slot, next_entry, idx_existed, st.log_gen)
     try write_state(fs, st)
+    try write_slot(fs, kind, rx, rz, slot, next_entry, idx_existed, st.log_gen)
     return next_rev
 }
 
@@ -1558,11 +1632,12 @@ pub fn vfs_flush(fs: dyn StoreFs, seq: u64) -> u64 ! CnrError {
     return seq
 }
 
-/// Clean shutdown (`Close` op): 0 fsyncs if already flushed, or 1 fsync if
-/// uncommitted mutations remain, then marks `store.state` cleanly closed so
-/// the next `Open` skips log scanning (< 1 ms).
+/// Clean shutdown (`Close` op): commits what isn't flushed yet, syncs the index, then marks
+/// `store.state` cleanly closed so the next `Open` skips log scanning (< 1 ms).
 pub fn vfs_close(fs: dyn StoreFs) ! CnrError {
     var st = try read_state(fs) else return
+    // Nothing changed since it was opened.
+    if st.clean_closed == 1 { return }
     if st.dirty != 0 or st.write_pos > st.committed_pos {
         let cmt = encode_commit_frame(st.log_gen, st.last_seq)
         match fs.write_at(String("store.cnr"), st.write_pos, cmt) {
@@ -1576,6 +1651,20 @@ pub fn vfs_close(fs: dyn StoreFs) ! CnrError {
         st.write_pos += u64(CMT_SIZE)
         st.committed_pos = st.write_pos
         st.dirty = 0u32
+    }
+    // The next Open takes the index as it is, so it has to be on the disk before the state says so.
+    // Syncing the files that didn't change costs next to nothing.
+    for region in try read_region_list(fs, st.log_gen) {
+        match fs.sync(region_rel_path(region.0, region.1, region.2)) {
+            ok => {},
+            err(VfsError.NotFound) => {},
+            err(e) => fail map_vfs("close sync idx", e),
+        }
+    }
+    match fs.sync(String("regions.list")) {
+        ok => {},
+        err(VfsError.NotFound) => {},
+        err(e) => fail map_vfs("close sync regions.list", e),
     }
     st.clean_closed = 1u32
     try write_state(fs, st)
@@ -1969,6 +2058,7 @@ fn swap_logs(fs: dyn StoreFs, st: StoreState, head: own MapHead) -> u64 ! CnrErr
         set_u32_le(mut idx, 4, u32(info.0.byte()))
         set_u64_le(mut idx, 8, u64.wrap(pack_pos(info.1, info.2)))
         set_u64_le(mut idx, 16, h.new_gen)
+        set_u64_le(mut idx, 24, u64(h.new_idx))
         for i in 0..1024usize {
             let from = i * MAP_SLOT_SIZE
             let e = decode_slot(table, from, h.new_idx)
@@ -1994,6 +2084,7 @@ fn swap_logs(fs: dyn StoreFs, st: StoreState, head: own MapHead) -> u64 ! CnrErr
         clean_closed: 0u32,
         idx_gen: h.new_idx,
         packed: u32.wrap(size >> 16),
+        synced: true,
     })
     try remove_files(fs, [COMPACT_LOG, COMPACT_MAP, COMPACT_FAILED])
     return size
@@ -2010,6 +2101,7 @@ pub fn vfs_maintain(fs: dyn StoreFs, tune: Compaction) -> (u64, u64)? ! CnrError
     if st.blocked { return none }
     if not st.compacting {
         if not is_due(st, tune) { return none }
+        st = try changing(fs, st)
         try start_compaction(fs, st)
         st.compacting = true
     }
@@ -2024,7 +2116,8 @@ pub fn vfs_maintain(fs: dyn StoreFs, tune: Compaction) -> (u64, u64)? ! CnrError
 
 /// Gives up on a compaction that failed, until the next Open. The store works on without it.
 pub fn vfs_block_compaction(fs: dyn StoreFs, why: String) ! CnrError {
-    var st = try read_state(fs) else return
+    let was = try read_state(fs) else return
+    var st = try changing(fs, was)
     st.compacting = false
     st.blocked = true
     try write_state(fs, st)
@@ -2038,6 +2131,7 @@ pub fn vfs_block_compaction(fs: dyn StoreFs, why: String) ! CnrError {
 /// Compacts the log in one go, after a Flush if it needs one. Returns the bytes reclaimed.
 pub fn vfs_compact_store(fs: dyn StoreFs) -> u64 ! CnrError {
     let was = try read_state(fs) else return 0u64
+    _ = try changing(fs, was)
     if not all_flushed(was) { _ = try vfs_flush(fs, was.last_seq) }
     let st = try read_state(fs) else return 0u64
     try start_compaction(fs, st)

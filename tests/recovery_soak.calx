@@ -1,0 +1,411 @@
+module tests.recovery_soak
+
+import std.bytes.{put_i32_le, put_u64_le, u64_le}
+import src.cnr_vfs.{Compaction, Rev16}
+import src.section_delta.{SectionEntry, SectionState, read_section_state, wire_section_revision}
+import src.vfs.{VfsError}
+import src.wire.{handle_wire_request, maintain_before}
+import tests.v024.wire.{handle_wire_request as old_request}
+import tests.v024.vfs.{StoreFs as OldFs, VfsError as OldError}
+import tests.fault_fs.{FaultFs, build_crash_image, clone_files, PendingWrite, enc_batch_header, enc_close, enc_delete, enc_flush, enc_open, enc_presence, enc_read, enc_read_sections, enc_save, enc_save_sections, make_entity_payload, next_rand, put_batch_save, put_blob, put_rev}
+
+/// The sections and fields that `to` has other than `from`.
+fn change(from: SectionState, to: SectionState) -> SectionEntry {
+    var entry = SectionEntry { base: from.revision, revision: to.revision, snapshot: false, sections: [], metadata: [] }
+    for (slot, bytes) in to.sections {
+        if not from.sections.contains(slot) or from.sections[slot] != bytes { entry.sections.push((slot, some(bytes.copy()))) }
+    }
+    for (slot, _) in from.sections { if not to.sections.contains(slot) { entry.sections.push((slot, none)) } }
+    for (name, bytes) in to.metadata {
+        if not from.metadata.contains(name) or from.metadata[name] != bytes { entry.metadata.push((name.copy(), some(bytes.copy()))) }
+    }
+    for (name, _) in from.metadata { if not to.metadata.contains(name) { entry.metadata.push((name.copy(), none)) } }
+    entry.sections.sort_by(|a, b| a.0.cmp(b.0))
+    entry.metadata.sort_by(|a, b| a.0.cmp(b.0))
+    return entry
+}
+
+fn put_item(out: mut List<u8>, cx: i32, from: u64, to: u64, form: u8, payload: List<u8>) {
+    out.push(9)
+    out.push(0)
+    put_i32_le(mut out, cx)
+    put_i32_le(mut out, 0)
+    put_u64_le(mut out, to)
+    out.push(1)
+    put_rev(mut out, wire_section_revision(from))
+    put_rev(mut out, wire_section_revision(to))
+    out.push(form)
+    put_blob(mut out, payload)
+}
+
+/// Bytes like a section's, which pack well: most blocks are what's below or beside them.
+fn blocks(seed: u64) -> List<u8> {
+    var x = seed * 77 + 5
+    var section: List<u8> = [10, 0, 12, 98, 108, 111, 99, 107, 95, 115, 116, 97, 116, 101, 115, 12, 0, 4, 100, 97, 116, 97, 0, 0, 1, 0]
+    var all: List<u8> = [1; 4096]
+    for k in 256usize..4096 {
+        let r = next_rand(mut x) % 40
+        all[k] = if r > 3 { all[k - 256] } else if r > 0 { all[k - 16] } else { u8.wrap(next_rand(mut x) % 16) }
+    }
+    for j in 0usize..2048 { section.push((all[j * 2] * 16) | all[j * 2 + 1]) }
+    return section
+}
+
+fn first(seed: u64) -> SectionState {
+    var state = SectionState { revision: 1 }
+    for i in 0u32..6 { state.sections.insert(i, if i % 2 == 0 { blocks(seed + u64(i)) } else { make_entity_payload(seed + u64(i), 900) }) }
+    state.metadata.insert(String("Heightmaps"), make_entity_payload(seed + 9, 200))
+    state.metadata.insert(String("LastUpdate"), [0u8; 8])
+    return state
+}
+
+/// `state` after a player's change, its bytes as `step` has them.
+fn next(state: SectionState, step: u64) -> SectionState {
+    var to = state.copy()
+    to.revision = state.revision + 1
+    let slot = u32.wrap(step % 6)
+    let at = usize.wrap(step * 97 % 800)
+    if let section = mut to.sections.find(slot) {
+        section[at] = section[at] ^ 85
+        // Now and then the palette grows, or a section goes or comes.
+        if step % 3 == 0 { section.push(u8.wrap(step)) }
+    }
+    if step % 7 == 0 { _ = to.sections.remove(slot) }
+    if step % 7 == 1 { to.sections.insert(40 + slot, [u8.wrap(step); 30]) }
+    if step % 5 == 0 { _ = to.metadata.remove("Heightmaps") }
+    if step % 5 == 1 { to.metadata.insert(String("Heightmaps"), [u8.wrap(step); 50]) }
+    to.metadata.insert(String("LastUpdate"), [u8.wrap(step); 8])
+    return to
+}
+
+struct Under { fs: FaultFs }
+fn same(e: VfsError) -> OldError { return match e { VfsError.NotFound => OldError.NotFound, e2 => OldError.Io(e2.message()) } }
+impl OldFs for Under {
+    fn read(self, name: String) -> List<u8> ! OldError { match self.fs.read(name) { ok(b) => return b, err(e) => fail same(e) } }
+    fn replace(self, name: String, data: List<u8>) ! OldError { if let err(e) = self.fs.replace(name, data) { fail same(e) } }
+    fn read_at(self, name: String, offset: u64, len: usize) -> List<u8> ! OldError { match self.fs.read_at(name, offset, len) { ok(b) => return b, err(e) => fail same(e) } }
+    fn write_at(self, name: String, offset: u64, data: List<u8>) ! OldError { if let err(e) = self.fs.write_at(name, offset, data) { fail same(e) } }
+    fn size(self, name: String) -> u64 ! OldError { match self.fs.size(name) { ok(b) => return b, err(e) => fail same(e) } }
+    fn rename(self, from: String, to: String) ! OldError { if let err(e) = self.fs.rename(from, to) { fail same(e) } }
+    fn remove(self, name: String) ! OldError { if let err(e) = self.fs.remove(name) { fail same(e) } }
+    fn sync(self, name: String) ! OldError { if let err(e) = self.fs.sync(name) { fail same(e) } }
+}
+
+
+fn rev(n: u64) -> Rev16 { return wire_section_revision(n) }
+
+struct Model {
+    fs: FaultFs
+    // Key: kind * 100 + index. The newest revision, 0 for none, what a flush promised, and each revision's bytes.
+    now: Map<u64, u64> = Map<u64, u64>()
+    sure: Map<u64, u64> = Map<u64, u64>()
+    all: Map<(u64, u64), List<u8>> = Map<(u64, u64), List<u8>>()
+    seq: u64 = 1
+    x: u64
+    log: List<String> = List<String>()
+    bad: bool = false
+    old: bool = false
+    ops: usize = 0
+    crashes: usize = 0
+    faults: usize = 0
+    fails: usize = 0
+}
+
+const CHUNKS: u64 = 7
+fn spot(key: u64) -> i32 { return i32.wrap(key % 100) * 13 - 30 }
+
+fn arm(fs: FaultFs, n: i64?) -> bool {
+    var s = fs.take()
+    let hit = if let left = s.until_fault { left < 0 } else { false }
+    s.until_fault = n
+    fs.put(s)
+    return hit
+}
+
+impl Model {
+    fn rnd(mut self, n: u64) -> u64 { return (next_rand(mut self.x) >> 9) % n }
+    fn ask(self, r: List<u8>) -> List<u8> {
+        if self.old {
+            let was = Under { fs: self.fs.copy() }
+            return old_request(was, r, true)
+        }
+        return handle_wire_request(self.fs, r, true, true)
+    }
+    fn say(mut self, s: String) { self.log.push(s.copy()) }
+    fn wrong(mut self, s: String) {
+        if self.bad { return }
+        self.bad = true
+        println("  WRONG: {s}")
+        for i in (if self.log.len() > 14 { self.log.len() - 14 } else { 0usize })..self.log.len() { println("     {self.log[i]}") }
+    }
+    fn read(self, key: u64) -> List<u8> { return self.ask(if key < 100 { enc_read_sections(spot(key), 0) } else { enc_read(u8.wrap(key / 100), spot(key), 0) }) }
+
+    /// Everything reads as one of its revisions, no older than `least`; `exact` as its newest.
+    fn check(mut self, exact: bool, what: String) {
+        var keys = List<u64>()
+        for (k, _) in self.now { keys.push(k) }
+        for key in keys {
+            let got = self.read(key)
+            let least = if exact { self.now[key] } else { self.sure.get(key) ?? 0u64 }
+            if got[0] == 1 {
+                if least != 0 { self.wrong("{what}: {key} is absent, should be {least}") }
+                self.now.insert(key, 0)
+                continue
+            }
+            if got[0] != 0 {
+                self.wrong("{what}: {key} (should be {least}) gives {got[0]} {String.from_utf8(got[got.len().min(5)..].copy()) ?? String("")}")
+                continue
+            }
+            let n = u64_le(got, 1)
+            if n < least { self.wrong("{what}: {key} is revision {n}, should be {least}") }
+            let known = self.all.contains((key, n))
+            if known { if got[21..] != self.all[(key, n)][..] { self.wrong("{what}: {key} at {n} has other bytes") } } else { self.wrong("{what}: {key} has revision {n} that never was") }
+            self.now.insert(key, n)
+            let bits = self.ask(enc_presence(u8.wrap(key / 100), spot(key) >> 5, 0))
+            let bit = (u64_le(bits, 1) >> usize.wrap(spot(key) & 31)) & 1
+            if bit != (if got.len() == 21 { 0u64 } else { 1u64 }) { self.wrong("{what}: presence of {key} is {bit}") }
+        }
+    }
+
+    /// The next save of `key`: the whole request, and its part of a batch.
+    fn save(mut self, key: u64, batch: mut List<u8>) -> List<u8> {
+        let was = self.now.get(key) ?? 0u64
+        self.seq += 1
+        let n = self.seq
+        let base: Rev16? = if was == 0 { none } else { some(rev(was)) }
+        let kind = u8.wrap(key / 100)
+        if kind != 0 {
+            let gone = was != 0 and not self.all[(key, was)].is_empty() and self.rnd(5) == 0
+            let bytes = if gone { List<u8>() } else { make_entity_payload(self.x, 50 + usize.wrap(self.rnd(900))) }
+            self.now.insert(key, n)
+            self.all.insert((key, n), bytes.copy())
+            self.say("save {key} {was}->{n}")
+            if gone { return enc_delete(kind, spot(key), 0, n, base, rev(n)) }
+            put_batch_save(mut batch, kind, spot(key), 0, n, base, rev(n), bytes)
+            return enc_save(kind, spot(key), 0, n, base, rev(n), bytes)
+        }
+        let form = self.rnd(2)
+        var state = first(self.x % 100000)
+        if was != 0 {
+            let old = read_section_state(self.all[(key, was)].copy())!
+            state = next(old, self.rnd(1000))
+            state.revision = n
+            self.now.insert(key, n)
+            self.all.insert((key, n), state.encode_snapshot()!)
+            self.say("save {key} {was}->{n} form {form}")
+            if form == 1 {
+                let entry = change(old, state).encode()!
+                put_item(mut batch, spot(key), was, n, 0, entry)
+                return enc_save_sections(spot(key), 0, n, base, rev(n), false, entry)
+            }
+            var whole = self.all[(key, n)].copy()
+            var head = List<u8>()
+            put_u64_le(mut head, was)
+            for i in 0usize..8 { whole[i] = head[i] }
+            put_item(mut batch, spot(key), was, n, 1, whole)
+            return enc_save_sections(spot(key), 0, n, base, rev(n), true, whole)
+        }
+        state.revision = n
+        let whole = state.encode_snapshot()!
+        self.now.insert(key, n)
+        self.all.insert((key, n), whole.copy())
+        self.say("first save {key} {n}")
+        return enc_save_sections(spot(key), 0, n, none, rev(n), true, whole)
+    }
+
+    fn send(mut self, request: List<u8>, faulty: bool, what: String) {
+        if not self.old and self.rnd(3) == 0 {
+            let tune = Compaction { min_dead: 3000 + self.rnd(60000), step_every: 1, step_bytes: 20000, last_bytes: 3000 }
+            if faulty and self.rnd(2) == 0 { _ = arm(self.fs, some(i64.wrap(self.rnd(40)))) }
+            let said = maintain_before(self.fs, request, tune)
+            if arm(self.fs, none) { self.faults += 1
+                self.say("  fault in upkeep") } else if let line = said { if line.0 { self.wrong("upkeep stopped by itself: {line.1}") } }
+            if said != none { self.say("  upkeep: {said!.1}") }
+        }
+        for turn in 0..5 {
+            if faulty and turn == 0 {
+                let n = self.rnd(16)
+                _ = arm(self.fs, some(i64.wrap(n)))
+                self.say("  {what}: operation {n} fails")
+            }
+            let r = self.ask(request)
+            let hit = arm(self.fs, none)
+            if hit { self.faults += 1 }
+            if r[0] == 0 {
+                // A batch's items have an answer each.
+                var whole = true
+                if what == "batch" {
+                    var p = 5usize
+                    while p < r.len() { if r[p] == 0 { p += 17 } else { whole = false
+                        break } }
+                }
+                if whole { return }
+            }
+            self.say("  {what} answered {r[0]} {String.from_utf8(r[r.len().min(6)..].copy()) ?? String("")}")
+            self.fails += 1
+            if not hit { self.wrong("{what} is refused: {r[0]} {String.from_utf8(r[r.len().min(6)..].copy()) ?? String("")}")
+                return }
+        }
+        self.wrong("{what} never worked")
+    }
+
+    fn open(mut self, faulty: bool) {
+        let request = enc_open(self.seq)
+        self.send(request, faulty, String("open"))
+    }
+
+    fn crash(mut self, sure: Map<u64, u64>) {
+        let s = self.fs.take()
+        let n = s.crash_points.len()
+        self.fs.put(s)
+        if n == 0 { return }
+        let p = usize.wrap(self.rnd(u64(n)))
+        let mode = self.rnd(4)
+        let t = self.fs.take()
+        let point = t.crash_points[p].copy()
+        self.fs.put(t)
+        var image = clone_files(point.0)
+        // Files differ in how much of them got there.
+        for (name, ops) in point.1 {
+            var one = Map<String, List<u8>>()
+            if let b = point.0.find(name.copy()) { one.insert(name.copy(), b.copy()) }
+            var pend = point.1.copy()
+            var others = List<String>()
+            for (k, _) in pend { if k != name { others.push(k.copy()) } }
+            for k in others { _ = pend.remove(k) }
+            let how = if self.rnd(3) == 0 { 9u64 } else { mode }
+            if how == 9 { pend = Map<String, List<PendingWrite>>() }
+            _ = ops
+            var got = build_crash_image(one, pend, how, mut self.x)
+            if let b = got.remove(name.copy()) { image.insert(name.copy(), b) }
+        }
+        let fresh = FaultFs.new(true)
+        var f = fresh.take()
+        f.durable = image
+        fresh.put(f)
+        self.fs = fresh
+        self.crashes += 1
+        self.say("CUT at point {p} of {n}, way {mode}")
+        self.sure = sure.copy()
+        let again = self.rnd(3) == 0 and not self.old
+        self.open(again)
+        self.check(false, String("after a cut"))
+    }
+
+    fn quiet(self) {
+        var s = self.fs.take()
+        s.crash_points.clear()
+        self.fs.put(s)
+    }
+}
+
+fn a_key(m: mut Model) -> u64 {
+    let r = m.rnd(12)
+    if r < CHUNKS { return r }
+    return 100 + (r % 2) * 100 + m.rnd(4)
+}
+
+/// `mode` 0 has this version alone, 1 both in turns, where 0.2.4 is spared the failures and power cuts that
+/// make it lose records by itself, and 2 only 0.2.4, with all of them.
+fn life(seed: u64, steps: usize, faulty: bool, mode: u64) -> Model {
+    var m = Model { fs: FaultFs.new(true), x: seed * 0x9E3779B97F4A7C15 | 1 }
+    m.old = mode == 2 or (mode == 1 and seed % 2 == 0)
+    m.open(false)
+    for step in 0..steps {
+        if m.bad { break }
+        m.quiet()
+        let before = m.sure.copy()
+        m.ops += 1
+        // 0.2.4 loses records to failed operations by itself.
+        let faulted = faulty and not (mode == 1 and m.old) and m.rnd(4) == 0
+        let what = m.rnd(20)
+        if mode == 1 and step > 25 and m.rnd(12) == 0 {
+            let stopped = m.rnd(2) == 0
+            let who = if m.old { "0.2.4" } else { "this version" }
+            m.say("{who} ends, stopped {stopped}")
+            if stopped {
+                m.send(enc_close(), false, String("close"))
+                m.sure = m.now.copy()
+            }
+            m.old = not m.old
+            let fault_at_start = faulty and not m.old and m.rnd(4) == 0
+            m.open(fault_at_start)
+            m.check(stopped, String("after the other version starts"))
+        } else if what < 9 {
+            let key = a_key(mut m)
+            var ignored = List<u8>()
+            let request = m.save(key, mut ignored)
+            m.send(request, faulted, String("save"))
+        } else if what < 12 and not m.old {
+            var picked = List<u64>()
+            for _ in 0..2 + m.rnd(4) { let k = a_key(mut m)
+                if not picked.contains(k) { picked.push(k) } }
+            var items = List<u8>()
+            var count = 0usize
+            for k in picked {
+                if k < 100 and (m.now.get(k) ?? 0u64) == 0 { continue }
+                let had = items.len()
+                let single = m.save(k, mut items)
+                if items.len() == had { m.send(single, false, String("delete")) } else { count += 1 }
+            }
+            if count > 0 {
+                var request = enc_batch_header(count)
+                request.extend(items)
+                m.send(request, faulted, String("batch"))
+            }
+        } else if what < 14 {
+            m.say("flush")
+            let request = enc_flush(m.seq)
+            m.send(request, faulted, String("flush"))
+            m.sure = m.now.copy()
+        } else if what == 17 {
+            m.say("stop and start")
+            if not m.old { if let line = maintain_before(m.fs, enc_close(), Compaction { min_dead: 1000 }) { if line.0 { m.wrong("closing: {line.1}") } } }
+            m.send(enc_close(), faulted, String("close"))
+            m.sure = m.now.copy()
+            m.open(faulted)
+        } else if what == 18 {
+            m.say("killed")
+            m.open(faulted)
+            // What wasn't flushed may be gone.
+            m.check(false, String("after a kill"))
+        }
+        if m.bad { break }
+        if m.rnd(3) == 0 { m.check(true, String("in play")) }
+        if m.rnd(6) == 0 and not (mode == 1 and m.old) {
+            // The promise counts from the last point on, so only what was sure before is.
+            m.crash(before)
+        }
+    }
+    return m
+}
+
+fn lives(mode: u64, name: String, count: usize) -> usize {
+    var ops = 0usize
+    var crashes = 0usize
+    var faults = 0usize
+    var fails = 0usize
+    var bad = 0usize
+    for seed in 1usize..count {
+        for faulty in [false, true] {
+            let m = life(u64(seed), 160, faulty, mode)
+            ops += m.ops
+            crashes += m.crashes
+            faults += m.faults
+            fails += m.fails
+            if m.bad {
+                bad += 1
+                println("^^ {name}, seed {seed} faulty {faulty}")
+            }
+        }
+        if bad > 5 { break }
+    }
+    println("{name}: {ops} operations, {crashes} power cuts, {faults} failed file operations of which {fails} were told, {bad} lives went wrong")
+    return bad
+}
+
+fn main() {
+    let alone = lives(0, String("this version"), 150)
+    let turns = lives(1, String("in turns with 0.2.4"), 100)
+    assert(alone + turns == 0)
+}
