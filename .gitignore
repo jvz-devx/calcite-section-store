@@ -6,3 +6,4 @@ target/
 *.calcite
 abi_host_test
 section_store_cli
+__pycache__/
